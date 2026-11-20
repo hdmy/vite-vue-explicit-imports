@@ -2,6 +2,7 @@
 import { cac } from 'cac'
 import { relative } from 'pathe'
 import pkg from '../package.json'
+import { auditProject } from './audit'
 import { countFindings, formatFileLine } from './report'
 import { check, migrate, openSession } from './run'
 import type { SessionOptions } from './run'
@@ -23,6 +24,9 @@ interface Flags {
   report?: boolean | string
   json?: boolean
   dryRun?: boolean
+  includeTests?: boolean
+  format?: string
+  failOnFindings?: boolean
 }
 
 const cli = cac('vite-vue-explicit-imports')
@@ -41,6 +45,7 @@ cli.option('--root <dir>', 'Project root')
   .option('--ignore-components <list>', 'Comma-separated component names')
   .option('--ignore-directives <list>', 'Comma-separated directive names')
   .option('--external-styles <list>', 'UI packages with styles provided separately in every entry point')
+  .option('--include-tests', 'Include test files under project source directories')
   .option('--exclude <list>', 'Comma-separated glob exclusions')
   .option('--report <path>', 'Write the check report to this path')
   .option('--no-report', 'Disable the check report', { default: '' })
@@ -56,7 +61,7 @@ function sessionOptions(paths: string[], flags: Flags): SessionOptions {
     mode = Object.fromEntries(CATEGORIES.map(category => [category, categories.includes(category) ? 'warn' : 'off']))
   }
   return {
-    root: flags.root, config: flags.config, mode, paths,
+    root: flags.root, config: flags.config, mode, paths, includeTests: flags.includeTests,
     importsDts: flags.importsDts, componentsDts: flags.componentsDts, unimportItems: flags.unimportItems,
     ignoreImports: split(flags.ignoreImports), ignoreComponents: split(flags.ignoreComponents),
     ignoreDirectives: split(flags.ignoreDirectives), externalStyles: split(flags.externalStyles),
@@ -103,6 +108,32 @@ cli.command('migrate [...paths]', 'Insert explicit imports and report manual wor
     }
   })
 
+cli.command('audit', 'Inspect test and repository risks before migration')
+  .option('--format <format>', 'Output format (text or json)')
+  .option('--fail-on-findings', 'Exit with status 1 when risks are found')
+  .action((flags: Flags) => {
+    if (cli.args.length) throw new Error('audit does not accept positional paths. Use --root to select the project.')
+    if (flags.format !== undefined && flags.format !== 'json' && flags.format !== 'text') {
+      throw new Error('Invalid audit format. Expected text or json.')
+    }
+    const result = auditProject(sessionOptions([], flags))
+    if (flags.json || flags.format === 'json') print(JSON.stringify(result, null, 2))
+    else {
+      for (const [name, path] of Object.entries({ imports: result.sources.imports, components: result.sources.components })) {
+        print(`${name} registry — ${path ? relative(result.root, path) : 'not loaded'}`)
+      }
+      for (const finding of result.findings) {
+        print(`${formatFileLine(finding, result.root)} [${finding.kind}] ${finding.name}. ${finding.message}`)
+      }
+      const { testFiles, total, globalMocks, byKind } = result.summary
+      print(`Audit — ${total} finding(s), ${testFiles} test file(s) scanned`)
+      print(Object.entries(byKind).map(([kind, count]) => `${kind} ${count}`).join(', '))
+      print(`Global mocks — ${globalMocks.calls} call(s) in ${globalMocks.files} file(s)`)
+      if (globalMocks.symbols.length) print(globalMocks.symbols.map(({ name, calls }) => `${name} (${calls})`).join(', '))
+    }
+    if (flags.failOnFindings && result.findings.length) process.exitCode = 1
+  })
+
 cli.help()
 cli.version(pkg.version)
 
@@ -111,7 +142,7 @@ try {
   const argv = [...process.argv]
   const optionsEnd = argv.indexOf('--')
   for (let index = 2; index < (optionsEnd === -1 ? argv.length : optionsEnd); index++) {
-    if (['--json', '--dry-run'].includes(argv[index])) argv[index] += '=true'
+    if (['--json', '--dry-run', '--include-tests', '--fail-on-findings'].includes(argv[index])) argv[index] += '=true'
   }
   cli.parse(argv, { run: false })
   if (cli.matchedCommand) await cli.runMatchedCommand()

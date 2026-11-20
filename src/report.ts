@@ -27,7 +27,7 @@ export function mergeReport(report: Report, file: string, findings: readonly Fin
   }
 }
 
-export function formatFileLine(finding: Finding, root?: string): string {
+export function formatFileLine(finding: Pick<Finding, 'file' | 'line' | 'column'>, root?: string): string {
   return `${root ? relative(root, finding.file) : finding.file}:${finding.line}:${finding.column}`
 }
 

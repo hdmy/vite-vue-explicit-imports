@@ -41,10 +41,19 @@ function shortenModule(file: string): string {
   return indexes.some(candidate => !concrete.includes(candidate)) ? stem : directory
 }
 
-const DEFAULT_EXCLUDE = [
-  '**/node_modules/**', '**/dist/**', '**/.git/**', '**/*.d.{ts,mts,cts}',
-  '**/*.config.*', '**/*.{test,spec}.*', '**/{test,tests,__tests__,e2e}/**',
+export const GENERATED_EXCLUDE = [
+  '**/node_modules/**', '**/dist/**', '**/.git/**', '**/.nuxt/**', '**/.output/**', '**/*.d.{ts,mts,cts}',
 ]
+export const TEST_PATHS = ['**/*.{test,spec}.*', '**/{test,tests,__tests__}/**']
+const DEFAULT_EXCLUDE = [...GENERATED_EXCLUDE, '**/*.config.*', '**/e2e/**']
+
+export function findViteConfig(root: string): string | undefined {
+  return ['ts', 'mts', 'js', 'mjs', 'cts', 'cjs'].map(ext => join(root, 'vite.config.' + ext)).find(isFile)
+}
+
+export function findVitestConfigs(root: string): string[] {
+  return globSync('vitest.config{,.*}.{ts,mts,cts,js,mjs,cjs}', { cwd: root, absolute: true }).sort()
+}
 
 interface TsConfig {
   extends?: string | string[]
@@ -73,6 +82,8 @@ function configPath(path: string): string {
   return path
 }
 
+export type ResolveProjectOptions = ExplicitImportsOptions
+
 export class Project {
   readonly root: string
   readonly srcDirs: string[]
@@ -81,12 +92,12 @@ export class Project {
   private readonly aliases = new Map<string, { path: string; wildcard: boolean }>()
   private readonly exclude: (path: string) => boolean
 
-  constructor(readonly options: ExplicitImportsOptions = {}) {
+  constructor(readonly options: ResolveProjectOptions = {}) {
     this.root = resolve(options.root ?? process.cwd())
     const src = join(this.root, 'src')
     this.srcDirs = options.srcDirs ?? (existsSync(src) && statSync(src).isDirectory() ? ['src'] : ['.'])
     this.modes = resolveModes(options.mode)
-    this.exclude = picomatch([...DEFAULT_EXCLUDE, ...options.exclude ?? []], { dot: true })
+    this.exclude = picomatch([...DEFAULT_EXCLUDE, ...(options.includeTests ? [] : TEST_PATHS), ...options.exclude ?? []], { dot: true })
 
     const visited = new Map<string, string | undefined>()
     const load = (filename: string): string | undefined => {
@@ -124,7 +135,7 @@ export class Project {
   sourceFiles(): string[] {
     const files = this.srcDirs.flatMap(dir => globSync('**/*.{ts,tsx,js,jsx,mts,mjs,cts,cjs,vue}', {
       cwd: resolve(this.root, dir), expandDirectories: false, absolute: true,
-      ignore: ['**/node_modules/**', '**/dist/**', '**/.git/**'],
+      ignore: GENERATED_EXCLUDE,
     }))
     return [...new Set(files)].filter(file => this.includes(file)).sort()
   }

@@ -111,8 +111,8 @@ describe('scripts', () => {
       resolve('node_modules/typescript/bin/tsc'), '--ignoreConfig', '--noEmit', '--strict', '--skipLibCheck',
       '--verbatimModuleSyntax', '--module', 'ESNext', '--moduleResolution', 'Bundler',
       '--target', 'ES2022', 'main.ts',
-    ], { cwd: dir, stdio: 'pipe' })
-  })
+    ], { cwd: dir, stdio: 'pipe', timeout: 20_000 })
+  }, 20_000)
 
   test('promotes mixed usages to runtime, honors hoisting, lexical shadows, and re-exports', () => {
     const source = [

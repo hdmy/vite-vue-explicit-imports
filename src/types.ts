@@ -28,6 +28,7 @@ export interface ExplicitImportsOptions {
   mode?: ModeOption
   root?: string
   srcDirs?: string[]
+  includeTests?: boolean
   exclude?: string[]
   alias?: Record<string, string>
   unimportItems?: string

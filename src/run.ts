@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
 import { isAbsolute, relative, resolve } from 'pathe'
@@ -6,7 +6,7 @@ import picomatch from 'picomatch'
 import type { ResolvedConfig } from 'vite'
 import { analyzeFile } from './analyze'
 import { applyFixes } from './fix'
-import { Project } from './project'
+import { findViteConfig, Project } from './project'
 import { assertRegistryReady, loadRegistry } from './registry'
 import type { Registry } from './registry'
 import { countFindings, reportPath, sortFindings, summarizeByDirectory, writeReport } from './report'
@@ -36,7 +36,7 @@ export function normalizeViteAliases(aliases: ResolvedConfig['resolve']['alias']
 export async function openSession(options: SessionOptions = {}): Promise<Session> {
   const root = resolve(options.root ?? process.cwd())
   const configFile = options.config === undefined
-    ? ['ts', 'mts', 'js', 'mjs', 'cts', 'cjs'].map(ext => resolve(root, `vite.config.${ext}`)).find(existsSync)
+    ? findViteConfig(root)
     : resolve(root, options.config)
   let viteAliases: Record<string, string> = {}
   let configError: string | undefined

@@ -34,9 +34,46 @@ pnpm exec vite-vue-explicit-imports check src/pages
 
 Both commands accept file, directory and quoted glob filters relative to the root. `check` prints findings and counts per category and directory. Its exit code is 1 when findings remain and 0 when clean. CLI errors use exit code 2. `migrate` lists changes and manual findings. A successful invocation exits 0.
 
-Shared flags include `--root <dir>`, `--config <file>`, `--category <list>`, `--imports-dts <file>`, `--components-dts <file>`, `--unimport-items <file>`, `--ignore-imports <list>`, `--ignore-components <list>`, `--ignore-directives <list>`, `--external-styles <list>`, `--exclude <list>` and `--json`. List flags accept comma-separated or repeated values. Configure brace-expansion globs through the JavaScript `exclude` option.
+Shared flags include `--root <dir>`, `--config <file>`, `--category <list>`, `--imports-dts <file>`, `--components-dts <file>`, `--unimport-items <file>`, `--ignore-imports <list>`, `--ignore-components <list>`, `--ignore-directives <list>`, `--include-tests`, `--external-styles <list>`, `--exclude <list>` and `--json`. List flags accept comma-separated or repeated values. Configure brace-expansion globs through the JavaScript `exclude` option.
 
 `check` writes `.explicit-imports-report.json` at the project root. Override it with `--report <path>` or disable it with `--no-report`. `migrate --dry-run` writes no source changes or report. Config loading is best effort. If it fails, CLI alias resolution uses project tsconfigs and explicit options.
+
+## Include unit tests
+
+`check` and `migrate` skip `*.test.*`, `*.spec.*` and `test/`, `tests/` or `__tests__/` directories by default. Pass `--include-tests` or set `includeTests: true` in `openSession` or `explicitImports` to include those files under the configured source directories. Generated folders, declaration files, E2E directories and explicit `--exclude` patterns stay excluded.
+
+```sh
+pnpm exec vite-vue-explicit-imports check --include-tests src
+pnpm exec vite-vue-explicit-imports migrate --include-tests --dry-run src/test
+```
+
+```ts
+import { check, openSession } from 'vite-vue-explicit-imports'
+
+const session = await openSession({ srcDirs: ['src', 'tests'], includeTests: true })
+const { report } = check(session, { report: false })
+```
+
+## Audit migration risks
+
+Run the audit before removing the plugins or their registries. It scans test files throughout the project for registry-backed global mocks and Vue Test Utils component overrides. It also checks for nested Git repositories in source directories and looks for AutoImport usage and virtual imports in Vitest setups.
+
+```sh
+pnpm exec vite-vue-explicit-imports audit
+pnpm exec vite-vue-explicit-imports audit --root ./apps/web --config vite.web.config.mts --format json
+pnpm exec vite-vue-explicit-imports audit --imports-dts src/auto-imports.d.ts --components-dts src/components.d.ts --json --fail-on-findings
+```
+
+`audit` prints text by default. Use `--format json` or `--json` for findings, source locations, per-kind counts and the most frequently mocked symbols. Findings exit with status 0 by default, or 1 with `--fail-on-findings`. Invalid arguments, missing explicitly requested files and configuration parse errors exit with status 2.
+
+The audit reads project files without executing config modules or writing a report. Alias and plugin detection uses static evidence, so review findings against computed or shared configurations. The output lists the loaded registries. Generate missing registries before relying on the mock and component-override counts.
+
+```ts
+import { auditProject } from 'vite-vue-explicit-imports'
+import type { AuditReport } from 'vite-vue-explicit-imports'
+
+const audit: AuditReport = auditProject({ root: './apps/web', config: 'vite.web.config.mts' })
+```
 
 ## Vite plugin
 
@@ -64,6 +101,7 @@ The plugin reads sources from disk, so earlier transforms cannot hide implicit i
 | `mode` | One mode for all categories or a per-category map. |
 | `root` | Project directory. Defaults to the Vite root in plugin use or the current directory in the CLI. |
 | `srcDirs` | Scan roots. Defaults to `['src']` when present and `['.']` otherwise. |
+| `includeTests` | Include unit test files and directories in the scan. Defaults to `false`. |
 | `exclude` | Extra globs alongside dependency, build, config, declaration and test exclusions. |
 | `alias` | Explicit local path aliases, such as `{ '@': 'src' }`. These override discovered aliases with the same key. |
 | `unimportItems`, `importsDts`, `componentsDts` | Registry paths relative to the root. A discovered or explicit unimport dump takes priority over the imports declaration. |
@@ -99,6 +137,13 @@ This example assumes Element Plus styles are supplied separately and `element-pl
 ```
 
 If Element Plus `v-loading` is intentionally global, register it once with `import { ElLoading } from 'element-plus'` and `app.use(ElLoading)` in `src/main.ts`. Configure `ignoreDirectives: ['loading']` or pass `--ignore-directives loading`.
+
+## Real-World Pitfalls
+
+- **Vitest and Vite import different globals.** Compare AutoImport options in `vitest.config.*` and `vite.config.*`. Replace `vi.stubGlobal` and `globalThis` assignments with `vi.mock(...)` against the actual imported module. Move Vue Test Utils overrides from `global.components` to `global.stubs`. If imports now reach `vue-router/auto-routes`, load the route plugin in Vitest or configure a resolvable alias or stub. [Vitest module mocks](https://vitest.dev/guide/mocking/modules.html) · [Vue Test Utils mounting options](https://test-utils.vuejs.org/api/#global)
+- **A whole-object `v-model` reassigns a reactive constant.** Explicitly importing `reactive` lets Vue classify `const form = reactive(...)` as `SETUP_REACTIVE_CONST`. A whole-object `v-model="form"` may then produce `ILLEGAL_REASSIGNMENT` in Vite or Rolldown. Bind individual fields, handle the update by mutating the existing object, or use a `ref` if replacing the entire value is intentional.
+- **UI stubs need the public API used by composite components.** If an explicit `ElInputNumber` import triggers a null access on mount, check whether the global `ElInputStub` exposes its input ref with `expose({ input })` and provides the expected input element.
+- **A nested source directory is a Git submodule.** Review and commit edits inside the submodule first, then record its updated reference in the parent repository.
 
 ## Remove the legacy plugins
 

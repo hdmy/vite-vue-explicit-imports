@@ -356,13 +356,13 @@ describe('Vite plugin', () => {
   })
 })
 
-describe('built CLI', () => {
+describe('built CLI', { timeout: 30_000 }, () => {
   beforeAll(() => {
     execFileSync('pnpm', ['run', 'build'], { stdio: 'pipe' })
   }, 30_000)
 
   function invoke(root: string, ...args: string[]) {
-    return spawnSync(process.execPath, [resolve('dist/cli.mjs'), ...args, '--root', root], { encoding: 'utf8' })
+    return spawnSync(process.execPath, [resolve('dist/cli.mjs'), ...args, '--root', root], { encoding: 'utf8', timeout: 15_000 })
   }
 
   test('ships executable entry points and supports check, JSON, explicit reports and exit codes', () => {
@@ -426,6 +426,67 @@ describe('built CLI', () => {
       '--ignore-directives', 'loading,visible', '--ignore-directives', 'focus', views)
     expect(result.status).toBe(1)
     expect(JSON.parse(result.stdout).findings.map((finding: Finding) => finding.name)).toEqual(['other'])
+  })
+
+  test('checks and migrates test files only when --include-tests is enabled', () => {
+    const tests = ['src/Widget.spec.ts', 'src/test/setup.ts']
+    const source = 'export const count = ref(1)\n'
+    const root = createProject({ [screen]: 'export const counter = 0', [views]: '<template><div /></template>',
+      ...Object.fromEntries(tests.map(file => [file, source])), 'src/test/skipped.ts': source })
+    const ignored = invoke(root, 'check', '--no-report', '--json', 'src')
+    expect(ignored.status).toBe(0)
+    expect(JSON.parse(ignored.stdout).findings).toEqual([])
+    const excluded = invoke(root, 'migrate', '--json', 'src')
+    expect(JSON.parse(excluded.stdout).changed).toEqual([])
+    const included = invoke(root, 'check', '--no-report', '--json', '--include-tests',
+      'src', '--exclude', '**/skipped.ts')
+    expect(included.status).toBe(1)
+    const files = tests.map(file => resolve(root, file))
+    expect(JSON.parse(included.stdout).findings.map((finding: Finding) => finding.file)).toEqual(files)
+    const changed = invoke(root, 'migrate', '--include-tests', 'src', '--json', '--exclude', '**/skipped.ts')
+    expect(changed.status).toBe(0)
+    expect(JSON.parse(changed.stdout).changed).toEqual(files)
+    for (const file of files) expect(readFileSync(file, 'utf8')).toBe("import { ref } from 'vue'\n" + source)
+    expect(readFileSync(resolve(root, 'src/test/skipped.ts'), 'utf8')).toBe(source)
+  })
+
+  test('audits with text or JSON and uses the requested finding exit policy', () => {
+    const externalMock = "vi.stubGlobal('local', vi.fn())"
+    const root = createProject({
+      'test/x.spec.ts': externalMock,
+      'vitest.config.ts': 'export default {}',
+      'src/routes.ts': "import 'vue-router/auto-routes'",
+      'vite.web.config.mts': "import { writeFileSync } from 'node:fs'\nwriteFileSync(new URL('./config-was-run', import.meta.url), 'yes')\nexport default {}",
+      'custom/imports.d.ts': "export {}; declare global { const local: typeof import('vue').ref }",
+      'custom/components.d.ts': 'export {}',
+    })
+    const flags = ['--config', 'vite.web.config.mts', '--imports-dts', 'custom/imports.d.ts',
+      '--components-dts', 'custom/components.d.ts']
+    const txt = invoke(root, 'audit', ...flags)
+    expect(txt.status).toBe(0)
+    expect(txt.stdout).toContain('Global mocks — 1 call(s) in 1 file(s)')
+    expect(txt.stdout).toContain('test/x.spec.ts:1:1')
+    expect(txt.stdout).toContain('vi.mock')
+    expect(txt.stdout).toContain('vue-router/auto-routes')
+    const json = invoke(root, 'audit', '--format', 'json', '--fail-on-findings', ...flags)
+    expect(json.status).toBe(1)
+    expect(JSON.parse(json.stdout)).toMatchObject({
+      summary: { total: 2, testFiles: 1, globalMocks: { files: 1, calls: 1, symbols: [{ name: 'local', calls: 1 }] } },
+    })
+    const shorthand = invoke(root, 'audit', '--json', ...flags)
+    expect(shorthand.status).toBe(0)
+    expect(JSON.parse(shorthand.stdout)).toEqual(JSON.parse(json.stdout))
+    expect(readFileSync(resolve(root, 'test/x.spec.ts'), 'utf8')).toBe(externalMock)
+    expect(existsSync(resolve(root, 'config-was-run'))).toBe(false)
+    expect(existsSync(resolve(root, '.explicit-imports-report.json'))).toBe(false)
+    expect(invoke(createProject(), 'audit', '--fail-on-findings').status).toBe(0)
+  })
+
+  test('reports audit argument and configuration errors with exit 2', () => {
+    const root = createProject()
+    expect(invoke(root, 'audit', '--format', 'csv')).toMatchObject({ status: 2, stderr: expect.stringContaining('Invalid audit format') })
+    expect(invoke(root, 'audit', '--format')).toMatchObject({ status: 2, stderr: expect.stringContaining('value is missing') })
+    expect(invoke(root, 'audit', '--config', 'missing.mts')).toMatchObject({ status: 2, stderr: expect.stringContaining('missing.mts') })
   })
 
   test('prints the package version without help text', () => {
