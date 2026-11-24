@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { resolve } from 'pathe'
 import { parseSync } from 'oxc-parser'
 import { afterEach, describe, expect, test } from 'vitest'
-import { analyzeFile, applyFixes, loadRegistry, Project, resolveModes } from '../src/index'
+import { analyzeFile, applyFixes, check, loadRegistry, migrate as migrateSession, openSession, Project, resolveModes } from '../src/index'
 import type { ExplicitImportsOptions } from '../src/index'
 
 const fixture = resolve('test/fixtures')
@@ -111,8 +111,8 @@ describe('scripts', () => {
       resolve('node_modules/typescript/bin/tsc'), '--ignoreConfig', '--noEmit', '--strict', '--skipLibCheck',
       '--verbatimModuleSyntax', '--module', 'ESNext', '--moduleResolution', 'Bundler',
       '--target', 'ES2022', 'main.ts',
-    ], { cwd: dir, stdio: 'pipe', timeout: 20_000 })
-  }, 20_000)
+    ], { cwd: dir, stdio: 'pipe', timeout: 120_000 })
+  }, 120_000)
 
   test('promotes mixed usages to runtime, honors hoisting, lexical shadows, and re-exports', () => {
     const source = [
@@ -219,16 +219,21 @@ describe('Vue SFCs', () => {
     expect(migrate('src/Only.vue', '<script setup></script>\n' + source).output.match(/<script setup>/g)).toHaveLength(1)
   })
 
-  test('registers components in Options API and reports bindings requiring manual work', () => {
+  test('registers components and directives in Options API and reports bindings requiring manual work', () => {
     const { output, findings } = migrate('src/Options.vue', readFileSync(resolve(fixture, 'Options.vue'), 'utf8'), elementPlusStyles)
     expect(output).toContain('import { ElButton } from "element-plus";')
     expect(output).toContain('import { RouterView } from "vue-router";')
+    expect(output).toContain('import vFocus from "@/directives/focus";')
     expect(output).toContain('    Other: {},\n    ElButton,\n    RouterView,\n')
-    expect(findings.filter(item => !item.fixable).map(item => item.name)).toEqual(['useStore', 'focus'])
-    expect(migrate('src/Options.vue', '<script>export default {}</script>\n<template><ElButton /></template>', elementPlusStyles).output)
-      .toContain('export default { components: { ElButton } }')
-    expect(migrate('src/Options.vue', '<script>export default { components: external }</script>\n<template><ElButton /></template>').findings)
-      .toMatchObject([{ name: 'ElButton', fixable: false }])
+    expect(output).toContain('directives: { loading: {}, focus: vFocus },')
+    expect(findings.filter(item => !item.fixable).map(item => item.name)).toEqual(['useStore'])
+    expect(migrate('src/Options.vue', '<script>export default {}</script>\n<template><ElButton v-loading /></template>', elementPlusStyles).output)
+      .toContain('export default { components: { ElButton }, directives: { loading: vLoading } }')
+    expect(migrate('src/Options.vue', '<script>export default { components: external, directives: external }</script>\n<template><ElButton v-loading /></template>', elementPlusStyles).findings)
+      .toMatchObject([
+        { name: 'ElButton', fixable: false, reason: expect.stringMatching(/Options API components registry/) },
+        { name: 'loading', fixable: false, reason: expect.stringMatching(/Options API directives registry/) },
+      ])
   })
 
   test('shares normal script bindings and deduplicates new imports between blocks', () => {
@@ -263,12 +268,16 @@ test('shares a runtime component import with a script type query', () => {
     'components.d.ts': "declare module 'vue' { interface GlobalComponents { RouterLink: typeof import('vue-router').RouterLink } }",
   })
   const source = '<script setup lang="ts">\ntype Link = typeof RouterLink\n</script>\n<template><RouterLink /></template>'
-  const { findings, output } = migrate('Link.vue', source, { root })
+  const { findings, output } = migrate('Link.vue', source, { root, externalStyles: ['vue-router'] })
   expect(findings).toMatchObject([{ kind: 'type', fixable: true }, { kind: 'component', fixable: true }])
   expect(output).toContain("import { RouterLink } from 'vue-router'")
   expect(output).not.toContain('import type')
   const existing = source.replace('type Link = typeof RouterLink', "import type { RouterLink } from 'vue-router'")
-  expect(migrate('Link.vue', existing, { root }).findings).toMatchObject([{ kind: 'component', fixable: false }])
+  const upgraded = migrate('Link.vue', existing, { root })
+  expect(upgraded.findings).toMatchObject([{ kind: 'component', fixable: true }])
+  expect(upgraded.findings[0].conflict).toBeUndefined()
+  expect(upgraded.output).toContain("import { RouterLink } from 'vue-router'")
+  expect(upgraded.output).not.toContain('import type')
 })
 
 test('handles TSX component references and Vue dynamic binding arguments', () => {
@@ -297,7 +306,11 @@ describe('Phase 1 review regressions', () => {
       ].join('\n'),
     })
     const { findings } = migrate('View.vue', '<template><ElButton v-loading /><Wrong /></template>', { root })
-    expect(findings.map(item => item.name)).toEqual(['ElButton', 'loading'])
+    expect(findings).toMatchObject([
+      { name: 'Wrong', fixable: false, reason: expect.stringContaining('missing from the registry') },
+      { name: 'ElButton', suggestion: "import { ElButton } from 'element-plus'" },
+      { name: 'loading', suggestion: "import { ElLoadingDirective as vLoading } from 'element-plus'" },
+    ])
   })
 
   test('registers an imported Options API component without duplicating the import', () => {
@@ -407,7 +420,11 @@ test.each([
 test('leaves a real top-level opposite-namespace collision manual', () => {
   const source = 'type ref = number\nexport const value = ref(1)'
   const { findings, output } = migrate('src/Collision.ts', source)
-  expect(findings).toMatchObject([{ name: 'ref', fixable: false, reason: 'An existing top-level binding uses this import name.' }])
+  expect(findings).toMatchObject([{
+    name: 'ref', fixable: false,
+    reason: expect.stringContaining("A local type declaration 'ref' owns this name"),
+    conflict: { kind: 'type-declaration', local: 'ref', alias: 'refType' },
+  }])
   expect(output).toBe(source)
 })
 
@@ -421,6 +438,21 @@ test('does not insert code outside a self-closing script setup tag', () => {
 })
 
 describe('module resolution during migration', () => {
+  test('keeps an importable suffix when a wildcard alias points at an index directory', () => {
+    const root = temporaryProject({
+      'tsconfig.json': JSON.stringify({
+        compilerOptions: { module: 'ESNext', moduleResolution: 'Bundler', noEmit: true, types: [], paths: { '@/*': ['./src/*'] } },
+        include: ['src'],
+      }),
+      'src/index.ts': 'export const useRoot = () => 1',
+      '.unimport-items.json': '[{"name":"useRoot","from":"./src/index.ts"}]',
+    })
+    const { output } = migrate('src/Entry.ts', 'export const value = useRoot()', { root, alias: { '@': 'src' } })
+    expect(output).toContain("from '@/index'")
+    writeFileSync(resolve(root, 'src/Entry.ts'), output)
+    execFileSync(process.execPath, [resolve('node_modules/typescript/bin/tsc'), '-p', resolve(root, 'tsconfig.json')])
+  })
+
   test.each([
     ['dump via alias', { '.unimport-items.json': '[{"from":"./src/utils/index.ts","name":"utility"}]' }, { '@': 'src' }, '@/utils/index'],
     ['dump via relative path', { '.unimport-items.json': '[{"from":"./src/utils/index.ts","name":"utility"}]' }, {}, './utils/index'],
@@ -448,7 +480,7 @@ describe('module resolution during migration', () => {
     expect(project.aliasFor(resolve(root, 'src', script), false)).toBe('@/Foo')
   })
 
-  test('keeps explicit extensions when multiple runtime modules share the stem', () => {
+  test('leaves ambiguous TypeScript paths to manual resolution', () => {
     const root = temporaryProject({
       '.unimport-items.json': '[{"from":"./src/utils.ts","name":"util"},{"from":"./src/utils/index.ts","name":"nested"}]',
       'src/utils.ts': 'export const util = () => "ts"',
@@ -456,9 +488,13 @@ describe('module resolution during migration', () => {
       'src/utils/index.ts': 'export const nested = () => "ts-index"',
       'src/utils/index.js': 'export const nested = () => "js-index"',
     })
-    const { output } = migrate('src/Use.ts', 'util(); nested()', { root, alias: { '@': 'src' } })
-    expect(output).toContain("import { util } from '@/utils.ts'")
-    expect(output).toContain("import { nested } from '@/utils/index.ts'")
+    const source = 'util(); nested()'
+    const { findings, output } = migrate('src/Use.ts', source, { root, alias: { '@': 'src' } })
+    expect(output).toBe(source)
+    expect(findings).toMatchObject([
+      { fixable: false, suggestion: "import { util } from '@/utils.ts'" },
+      { fixable: false, suggestion: "import { nested } from '@/utils/index.ts'" },
+    ])
   })
 
   test('keeps the index when a package manifest or an extensionless file can take precedence', () => {
@@ -574,3 +610,892 @@ test.each(['...localComponents', '[dynamicKey]: CustomBtn', 'get CustomBtn() { r
     expect(output).toBe(source)
   },
 )
+
+test('auto-migrates local SFC components by default while still guarding unconfirmed third-party UI packages', () => {
+  const root = temporaryProject({
+    'components.d.ts': [
+      "declare module 'vue' { interface GlobalComponents {",
+      "  TheWidget: typeof import('./src/ui/Widget.vue').default",
+      "  ThirdPartyCard: typeof import('some-ui-kit').ThirdPartyCard",
+      '} }',
+    ].join('\n'),
+    'auto-imports.d.ts': "export {}; declare global { const TheWidget: typeof import('./src/ui/Widget.vue').default }",
+  })
+  const source = '<script setup>const widget = TheWidget</script><template><TheWidget /><ThirdPartyCard /></template>'
+  const result = migrate('src/Host.vue', source, { root })
+  expect(result.findings).toMatchObject([
+    { category: 'imports', name: 'TheWidget', fixable: true },
+    { category: 'components', name: 'TheWidget', fixable: true },
+    { category: 'components', name: 'ThirdPartyCard', fixable: false, reason: expect.stringContaining('some-ui-kit') },
+  ])
+  expect(result.output).toContain("import TheWidget from './ui/Widget.vue'")
+  expect(result.output).not.toContain("from 'some-ui-kit'")
+  expect(migrate('src/Host.vue', source, { root, externalStyles: ['some-ui-kit'] }).output)
+    .toContain("import { ThirdPartyCard } from 'some-ui-kit'")
+})
+
+test('auto-migrates Element Plus components and v-loading when full theme CSS or SCSS is imported', () => {
+  const root = temporaryProject({
+    'tsconfig.json': JSON.stringify({ compilerOptions: { paths: { '@/*': ['src/*'] } } }),
+    'src/main.ts': "import '@/styles/element.scss'",
+    'src/styles/element.scss': "@use 'element-plus/theme-chalk/src/index.scss' as *;",
+    'src/components/PageHeader.vue': '<template><header /></template>',
+    'components.d.ts': [
+      "declare module 'vue' { interface GlobalComponents {",
+      "  ElButton: typeof import('element-plus/es').ElButton",
+      "  ElTable: typeof import('element-plus/es').ElTable",
+      "  PageHeader: typeof import('./src/components/PageHeader.vue').default",
+      '}',
+      'interface GlobalDirectives {',
+      "  vLoading: typeof import('element-plus/es').ElLoadingDirective",
+      '} }',
+    ].join('\n'),
+  })
+  const page = '<template><PageHeader /><el-table v-loading="busy"><el-button /></el-table></template>'
+  const { findings, output } = migrate('src/pages/403.vue', page, { root })
+  expect(findings.every(item => item.fixable)).toBe(true)
+  expect(output).toContain('<script setup lang="ts">')
+  expect(output).toContain("import PageHeader from '@/components/PageHeader.vue'")
+  expect(output).toContain("import { ElTable, ElLoadingDirective as vLoading, ElButton } from 'element-plus'")
+})
+
+test('reports unresolved component tags and directives by default, respecting ignore lists and explicit opt-out', () => {
+  const source = `<script setup>
+import Known from './Known.vue'
+</script>
+<template><main><Transition><Known /></Transition><global-widget /><el-tree-select /><ElTreeSelect /><div v-permission /></main></template>`
+  const defaultResult = migrate('src/Widget.vue', source)
+  expect(defaultResult.findings).toMatchObject([
+    { name: 'global-widget', line: 4, kind: 'component', fixable: false },
+    { name: 'el-tree-select', line: 4, kind: 'component', fixable: false },
+    { name: 'v-permission', line: 4, kind: 'directive', fixable: false },
+  ])
+  expect(defaultResult.output).toBe(source)
+  const filtered = migrate('src/Widget.vue', source, { ignoreComponents: ['GlobalWidget'], ignoreDirectives: ['permission'] })
+  expect(filtered.findings).toMatchObject([{ name: 'el-tree-select', line: 4, kind: 'component', fixable: false }])
+  expect(migrate('src/Widget.vue', source, { reportUnknownComponents: false }).findings).toEqual([])
+})
+
+test('does not falsely report static global registrations, Vue built-ins, or self-recursive components as unresolved', () => {
+  const root = temporaryProject({
+    'components.d.ts': "declare module 'vue' { export interface GlobalComponents {} }",
+    'src/main.ts': [
+      "import { createApp } from 'vue'",
+      "import { createRouter, createWebHistory } from 'vue-router'",
+      'const app = createApp({})',
+      "app.component('SingletonBanner', {})",
+      "app.directive('track', {})",
+      'app.use(createRouter({ history: createWebHistory(), routes: [] }))',
+      "app.mount('#app')",
+    ].join('\n'),
+  })
+  const source = [
+    '<template>',
+    '  <KeepAlive><Teleport to="body"><Suspense><RouterView /></Suspense></Teleport></KeepAlive>',
+    '  <SingletonBanner v-track />',
+    '  <AppShell />',
+    '  <SingletonComponents />',
+    '</template>',
+  ].join('\n')
+  const { findings } = migrate('src/AppShell.vue', source, { root })
+  expect(findings).toMatchObject([
+    { name: 'SingletonComponents', category: 'components', kind: 'component', fixable: false },
+  ])
+})
+
+test('merges runtime specifiers into a default-only import without changing its style', () => {
+  const source = 'import Vue /* keep */ from "vue";\r\nconst count: VueRef<number> = ref(1);'
+  expect(migrate('src/Default.ts', source).output).toBe(
+    'import Vue, { ref } /* keep */ from "vue";\r\nimport type { Ref as VueRef } from "vue";\r\nconst count: VueRef<number> = ref(1);',
+  )
+})
+
+test('leaves attributed and namespace imports separate from new named imports', () => {
+  const source = 'import Vue from "vue" with { type: "example" };\nimport * as allVue from "vue";\nref(1)'
+  expect(migrate('src/Attributed.ts', source).output).toBe(source.replace('ref(1)', 'import { ref } from "vue";\nref(1)'))
+})
+
+test('deduplicates requests against each other and existing imports', () => {
+  const project = new Project({ root })
+  const analysis = analyzeFile('src/Duplicates.ts', "import { computed } from 'vue'\ncomputed(() => ref(1))", project, loadRegistry(project))
+  const requests = analysis.scripts[0].requests
+  requests.push({ ...requests[0] }, { from: 'vue', exportName: 'computed', local: 'computed', type: false })
+  expect(applyFixes(analysis)).toBe("import { computed, ref } from 'vue'\ncomputed(() => ref(1))")
+})
+
+const longNames = ['alphaWithLongDescriptiveName', 'betaWithLongDescriptiveName', 'gammaWithLongDescriptiveName']
+const longPackage = 'package-with-a-deliberately-long-name'
+function wrappingProject(): string {
+  return temporaryProject({
+    'auto-imports.d.ts': 'export {}; declare global { ' + longNames.map(name =>
+      `const ${name}: typeof import('${longPackage}').${name}`).join('; ') + ' }',
+  })
+}
+
+test('wraps new named imports using surrounding quotes, semicolons, indentation and CRLF', () => {
+  const root = wrappingProject()
+  const source = '<script setup lang="ts">\r\n\timport { existing } from "another";\r\n\t' + longNames.map(name => name + '()').join('; ') + ';\r\n</script>'
+  const { output } = migrate('src/Wrapped.vue', source, { root })
+  const wrapped = ['\timport {', ...longNames.map(name => '\t\t' + name + ','), '\t} from "' + longPackage + '";'].join('\r\n')
+  expect(output).toContain(wrapped)
+  expect(output.replace(wrapped + '\r\n', '')).toBe(source)
+})
+
+test.each([true, false])('wraps existing named imports and preserves comments and trailing comma preference (%s)', trailing => {
+  const root = wrappingProject()
+  const source = `import { existing /* existing, } */${trailing ? ',' : ''} } from "${longPackage}";\n`
+    + longNames.map(name => name + '()').join('\n')
+  const { output } = migrate('src/Wrapped.ts', source, { root })
+  const expected = ['import {', '  existing /* existing, } */,', ...longNames.map((name, index) =>
+    '  ' + name + (trailing || index < longNames.length - 1 ? ',' : '')), `} from "${longPackage}";`].join('\n')
+  expect(output).toBe(expected + '\n' + longNames.map(name => name + '()').join('\n'))
+})
+
+test('wraps additions to a default-only import with the file’s multiline import style', () => {
+  const root = wrappingProject()
+  const head = 'import {\n    existing\n} from "another";\n'
+  const source = head + `import Default from "${longPackage}";\n` + longNames.map(name => name + '()').join('\n')
+  const { output } = migrate('src/DefaultLong.ts', source, { root })
+  expect(output).toBe(head + ['import Default, {', ...longNames.map((name, index) =>
+    '    ' + name + (index < longNames.length - 1 ? ',' : '')), `} from "${longPackage}";`, ...longNames.map(name => name + '()')].join('\n'))
+})
+
+test('uses statement style for new imports in a script without existing imports', () => {
+  const root = wrappingProject()
+  const code = 'const label = "demo";\n' + longNames.map(name => name + '();').join('\n')
+  const { output } = migrate('src/Style.ts', code, { root })
+  expect(output).toBe(['import {', ...longNames.map(name => '  ' + name + ','), `} from "${longPackage}";`, code].join('\n'))
+})
+
+test.each([true, false])('detects only full theme styles reachable through a static app entry (HTML: %s)', html => {
+  const root = temporaryProject({
+    ...(html && { 'index.html': '<link rel="stylesheet" href="/src/styles/base.css"><script type="module" src="/src/main.ts"></script>' }),
+    'src/main.ts': "import './App.vue'",
+    'src/App.vue': '<template><div/></template><style lang="scss" src="./styles/element.scss"></style>',
+    'src/styles/base.css': 'body { margin: 0 }',
+    'src/styles/element.scss': "@forward 'palette';",
+    'src/styles/_palette.scss': "@use 'element-plus/theme-chalk/src/index.scss' as *;",
+    'src/styles/unused.scss': "@use 'ant-design-vue/dist/antd.less';",
+  })
+  expect([...new Project({ root }).detectedStylePackages()]).toEqual(['element-plus'])
+})
+
+test('an orphan full theme cannot make an Element Plus finding fixable', () => {
+  const root = temporaryProject({
+    'index.html': '<script type="module" src="/src/client.ts"></script>',
+    'src/client.ts': 'export {}',
+    'src/main.ts': "import './styles/unused-element.scss'",
+    'src/styles/unused-element.scss': "@use 'element-plus/theme-chalk/src/index.scss';",
+    'components.d.ts': "declare module 'vue' { interface GlobalComponents { ElButton: typeof import('element-plus').ElButton } }",
+  })
+  const source = '<template><ElButton /></template>'
+  expect(migrate('src/App.vue', source, { root })).toMatchObject({
+    output: source, findings: [{ fixable: false, reason: expect.stringContaining('--external-styles element-plus') }],
+  })
+  expect(migrate('src/App.vue', source, { root, externalStyles: ['element-plus'] }).output).toContain("import { ElButton } from 'element-plus'")
+})
+
+test.each([
+  ["import { createApp as app } from 'vue'; import { createRouter as router } from 'vue-router'; app({}).use(router({})).mount('#app')", undefined],
+  ["import { createSSRApp } from 'vue'; import router from './router'; const app = createSSRApp({}); app.use(router); export default app", "import { createRouter } from 'vue-router'; export default createRouter({})"],
+  ["import * as Vue from 'vue'; import { router as installed } from './router'; Vue.createApp({}).use({}).use(installed).mount('#app')", "import { createRouter } from 'vue-router'; const router = createRouter({}); export { router }"],
+  ["import { createApp } from 'vue'; import { createRouter } from 'vue-router'; const router = createRouter({}); const plugin = { install(app) { app.use(router) } }; createApp({}).use(plugin).mount('#app')", undefined],
+])('recognizes RouterView when a Vue application installs a confirmed router', (main, router) => {
+  const root = temporaryProject({ 'src/main.ts': main, ...(router && { 'src/router/index.ts': router }) })
+  expect(migrate('src/Host.vue', '<template><RouterView /></template>', { root }).findings).toEqual([])
+  expect([...new Project({ root }).globalRegistrations().components]).toEqual(['RouterLink', 'RouterView'])
+})
+
+test('reports RouterView when a router is unused and only axios calls use()', () => {
+  const root = temporaryProject({
+    'src/main.ts': "import axios from 'axios'; import { createRouter } from 'vue-router'; const router = createRouter({}); axios.interceptors.request.use(router)",
+  })
+  expect(migrate('src/Host.vue', '<template><RouterView /></template>', { root }).findings)
+    .toMatchObject([{ name: 'RouterView', fixable: false }])
+})
+
+test.each([true, false])('requires theme coverage in each HTML app before fixing registered components (%s)', async bothCovered => {
+  const root = temporaryProject({
+    'index.html': '<link rel="stylesheet" href="/src/theme.scss"><script type="module" src="/src/main.ts"></script>',
+    'admin.html': '<script type="module" src="/src/admin.ts"></script>',
+    'about.html': '<h1>About</h1>',
+    'src/main.ts': 'export {}',
+    'src/admin.ts': bothCovered ? "import './theme.scss'" : 'export {}',
+    'src/theme.scss': "@use 'element-plus/theme-chalk/src/index.scss';",
+    'src/App.vue': '<template><ElButton /></template>',
+    'components.d.ts': "declare module 'vue' { interface GlobalComponents { ElButton: typeof import('element-plus').ElButton } }",
+  })
+  expect(new Project({ root }).detectedStylePackages().has('element-plus')).toBe(bothCovered)
+  const options = { root, mode: { imports: 'off' as const, directives: 'off' as const } }
+  const session = await openSession(options)
+  expect(check(session, { report: false }).report.findings).toMatchObject([{ name: 'ElButton', fixable: bothCovered }])
+  const result = migrateSession(session, { dryRun: true })
+  if (bothCovered) expect(result.changed).toEqual([resolve(root, 'src/App.vue')])
+  else {
+    expect(result.changed).toEqual([])
+    expect(result.manual).toMatchObject([{ reason: expect.stringContaining('--external-styles element-plus') }])
+    const confirmed = await openSession({ ...options, externalStyles: ['element-plus'] })
+    expect(migrateSession(confirmed, { dryRun: true }).changed).toEqual([resolve(root, 'src/App.vue')])
+  }
+})
+
+test.each([
+  ['independent fallback scripts', { 'src/index.ts': 'export {}' }],
+  ['unresolvable HTML entry', {
+    'index.html': '<script type="module" src="/src/main.ts"></script>',
+    'admin.html': '<script type="module" src="/src/missing.ts"></script>',
+  }],
+  ['static HTML only', { 'about.html': '<h1>About</h1>' }],
+])('rejects theme coverage with %s', (_case, files) => {
+  const root = temporaryProject({
+    'src/main.ts': "import 'element-plus/theme-chalk/index.css'",
+    ...files,
+  } as Record<string, string>)
+  expect(new Project({ root }).detectedStylePackages().has('element-plus')).toBe(false)
+})
+
+test('recognizes direct, chained and installed Vue registrations across source modules', () => {
+  const root = temporaryProject({
+    'src/main.ts': `
+      import { createApp } from 'vue';
+      import { createSSRApp as create } from 'vue';
+      import { installFeatures, setupApp } from './features';
+      const app = create({}).use(installFeatures).component('ChainedCard', {}).directive('chained', {});
+      app.component('GlobalCard', {});
+      app.directive('focus', {});
+      app.use({ install(app) { app.component('PluginCard', {}); app.directive('plugin', {}) } });
+      setupApp(app);
+      app.mount('#app');
+    `,
+    'src/features.ts': `
+      import { createRouter } from 'vue-router';
+      const router = createRouter({});
+      export const installFeatures = app => {
+        app.component('FeatureCard', {});
+        app.directive('feature', {});
+        app.use(router);
+      };
+      export function setupApp(app) {
+        app.component('HelperCard', {});
+        app.directive('helper', {});
+      }
+    `,
+  })
+  const tags = '<GlobalCard v-focus/><ChainedCard v-chained/><PluginCard v-plugin/><FeatureCard v-feature/><HelperCard v-helper/><RouterView/>'
+  expect(migrate('src/App.vue', '<template>' + tags + '</template>', { root }).findings).toEqual([])
+  expect(new Project({ root }).globalRegistrations()).toMatchObject({
+    components: new Set(['GlobalCard', 'ChainedCard', 'PluginCard', 'FeatureCard', 'HelperCard', 'RouterLink', 'RouterView']),
+    directives: new Set(['focus', 'chained', 'plugin', 'feature', 'helper']),
+  })
+})
+
+test('reports unregisterable receivers and helpers that never receive a verified Vue app', async () => {
+  const root = temporaryProject({
+    'components.d.ts': 'export {}',
+    'src/App.vue': '<template><LegacyWidget v-legacy /><UnusedGlobal/><FakeHelper/><Reassigned/><GetterChain/></template>',
+    'src/main.ts': `
+      import { createApp } from 'vue';
+      const registry = { component(n: string, v: unknown) {}, directive(n: string, v: unknown) {} };
+      registry.component('LegacyWidget', {});
+      registry.directive('legacy', {});
+      function register(app) { app.component('UnusedGlobal', {}) }
+      function fake(app) { app.component('FakeHelper', {}) }
+      fake(registry);
+      function replaced(app) { app = registry; app.component('Reassigned', {}); }
+      const app = createApp({});
+      replaced(app);
+      app.component('OtherWidget').component('GetterChain', {});
+    `,
+  })
+  const session = await openSession({ root, mode: { imports: 'off' } })
+  const findings = check(session, { report: false }).report.findings
+  expect(findings.map(item => item.name).sort()).toEqual(['FakeHelper', 'GetterChain', 'LegacyWidget', 'Reassigned', 'UnusedGlobal', 'v-legacy'])
+  expect(findings.every(item => item.fixable === false)).toBe(true)
+})
+
+test.each([
+  ['awaited bootstrap', 'async function bootstrap() { setup() }\nawait bootstrap()'],
+  ['void bootstrap', 'async function bootstrap() { setup() }\nvoid bootstrap()'],
+  ['promise continuation', 'async function bootstrap() { setup() }\nbootstrap().catch(console.error)'],
+  ['arrow function', 'const init = () => { setup() }; init()'],
+  ['async IIFE', '(async () => { setup() })()'],
+])('finds Vue registrations through a top-level %s invocation', (_name, invocation) => {
+  const root = temporaryProject({
+    'src/main.ts': `
+      import { createApp } from 'vue';
+      import { createRouter } from 'vue-router';
+      function setup() {
+        const app = createApp({});
+        app.use(createRouter({}));
+        app.component('GlobalBadge', {});
+        app.directive('focus', {});
+        app.mount('#app');
+      }
+      ${invocation}
+    `,
+  })
+  expect(new Project({ root }).globalRegistrations()).toEqual({
+    components: new Set(['RouterLink', 'RouterView', 'GlobalBadge']), directives: new Set(['focus']),
+  })
+})
+
+test('keeps Vue global registrations unresolved when startup is only exported or guarded', () => {
+  const root = temporaryProject({
+    'src/main.ts': `
+      import { createApp } from 'vue';
+      import { createRouter } from 'vue-router';
+      export function neverCalled() {
+        const app = createApp({});
+        app.use(createRouter({}));
+        app.component('NeverRegistered', {});
+      }
+      false && neverCalled();
+      if (false) neverCalled();
+      while (false) neverCalled();
+    `,
+  })
+  const source = '<template><RouterView/><NeverRegistered/></template>'
+  expect(migrate('src/App.vue', source, { root }).findings.map(item => item.name).sort()).toEqual(['NeverRegistered', 'RouterView'])
+})
+
+test('ignores unmounted app instances and registrations from detached modules', () => {
+  const root = temporaryProject({
+    'src/main.ts': `
+      import { createApp } from 'vue';
+      import App from './App.vue';
+      const unusedApp = createApp(App);
+      unusedApp.component('BaseLayout', {});
+      createApp(App).mount('#app');
+    `,
+    'src/App.vue': '<template><BaseLayout/><DetachedWidget/></template>',
+    'src/detached.ts': "import { createApp } from 'vue'; createApp({}).component('DetachedWidget', {}).mount('#detached')",
+  })
+  expect(migrate('src/App.vue', readFileSync(resolve(root, 'src/App.vue'), 'utf8'), { root }).findings.map(item => item.name))
+    .toEqual(['BaseLayout', 'DetachedWidget'])
+})
+
+test.each(['separate HTML', 'shared entry', 'shared factory'])('scopes global registrations by App root with a %s', layout => {
+  const root = temporaryProject({
+    ...(layout === 'separate HTML' ? {
+      'a.html': '<script type="module" src="/src/main-a.ts"></script>',
+      'b.html': '<script type="module" src="/src/main-b.ts"></script>',
+    } : { 'src/main.ts': layout === 'shared entry' ? "import './main-a'; import './main-b'" : `
+      import { createApp } from 'vue';
+      import A from './AppA.vue';
+      import B from './AppB.vue';
+      function create(root) { return createApp(root) }
+      create(A).component('GlobalWidget', {}).mount('#a');
+      create(B).mount('#b');
+    ` }),
+    'src/main-a.ts': "import { createApp } from 'vue'; import App from './AppA.vue'; createApp(App).component('GlobalWidget', {}).mount('#a')",
+    'src/main-b.ts': "import { createApp } from 'vue'; import App from './AppB.vue'; createApp(App).mount('#b')",
+    'src/AppA.vue': "<script setup>import Shared from './Shared.vue'</script><template><GlobalWidget/><Shared/></template>",
+    'src/AppB.vue': "<script setup>import Shared from './Shared.vue'</script><template><GlobalWidget/><Shared/></template>",
+    'src/Shared.vue': '<template><GlobalWidget/></template>',
+  })
+  const checkFile = (path: string) => migrate(path, readFileSync(resolve(root, path), 'utf8'), { root }).findings.map(item => item.name)
+  expect(checkFile('src/AppA.vue')).toEqual([])
+  expect(checkFile('src/AppB.vue')).toEqual(['GlobalWidget'])
+  expect(checkFile('src/Shared.vue')).toEqual(['GlobalWidget'])
+  expect(new Project({ root }).globalRegistrations(resolve(root, 'src/orphan.vue')).components.size).toBe(0)
+})
+
+test('uses a returned SSR entry app while ignoring an exported helper that mutates a mounted app', () => {
+  const root = temporaryProject({
+    'src/main.ts': `
+      import { createApp, createSSRApp } from 'vue';
+      import App from './App.vue';
+      import Server from './Server.vue';
+      const app = createApp(App);
+      app.mount('#app');
+      export function unused() { app.component('Unused', {}); return app }
+      export default () => createSSRApp(Server).component('ServerWidget', {})
+    `,
+    'src/App.vue': '<template><Unused/></template>',
+    'src/Server.vue': '<template><ServerWidget/></template>',
+  })
+  expect(new Project({ root }).globalRegistrations(resolve(root, 'src/App.vue')).components.size).toBe(0)
+  expect(new Project({ root }).globalRegistrations(resolve(root, 'src/Server.vue')).components).toEqual(new Set(['ServerWidget']))
+})
+
+describe('Phase P1 codemod gaps', () => {
+  const tsconfig = '{"compilerOptions":{"paths":{"@/*":["src/*"]}}}'
+  const typecheckVerbatim = (dir: string) => execFileSync(process.execPath, [
+    resolve('node_modules/typescript/bin/tsc'), '--ignoreConfig', '--noEmit', '--strict', '--skipLibCheck',
+    '--verbatimModuleSyntax', '--module', 'ESNext', '--moduleResolution', 'Bundler',
+    '--target', 'ES2022', 'main.ts',
+  ], { cwd: dir, stdio: 'pipe', timeout: 120_000 })
+
+  function typeImportProject(files: Record<string, string> = {}): string {
+    return temporaryProject({
+      'tsconfig.json': tsconfig,
+      'components.d.ts': [
+        "declare module 'vue' {",
+        '  interface GlobalComponents {',
+        "    BaseImageView: typeof import('@/components/common/BaseImageView.vue').default",
+        "    BaseVideoView: typeof import('@/components/common/BaseVideoView.vue').default",
+        '  }',
+        '}',
+      ].join('\n'),
+      'src/components/common/BaseImageView.vue': '<template><div /></template>',
+      'src/components/common/BaseVideoView.vue': '<template><div /></template>',
+      ...files,
+    })
+  }
+
+  function barrelProject(files: Record<string, string> = {}): string {
+    return temporaryProject({
+      'tsconfig.json': tsconfig,
+      'components.d.ts': [
+        "declare module 'vue' {",
+        '  interface GlobalComponents {',
+        "    BaseImageView: typeof import('@/components/common/components').BaseImageView",
+        "    XhsCoverResultItem: typeof import('@/components/common/components').XhsCoverResultItem",
+        '  }',
+        '}',
+      ].join('\n'),
+      'src/components/common/components.ts': [
+        'export const BaseImageView = {}',
+        'export const XhsCoverResultItem = {}',
+        'export const OtherValue = 1',
+        'export type OtherType = { id: number }',
+      ].join('\n'),
+      ...files,
+    })
+  }
+
+  test('promotes default type imports for sibling template components', () => {
+    const root = typeImportProject()
+    const source = [
+      '<script setup lang="ts">',
+      "import type BaseImageView from './BaseImageView.vue'",
+      "import type BaseVideoView from './BaseVideoView.vue'",
+      '</script>',
+      '<template><BaseImageView /><BaseVideoView /></template>',
+    ].join('\n')
+    const { findings, output } = migrate('src/components/common/Probe.vue', source, { root })
+    expect(findings).toMatchObject([
+      { name: 'BaseImageView', kind: 'component', fixable: true },
+      { name: 'BaseVideoView', kind: 'component', fixable: true },
+    ])
+    expect(findings.every(finding => finding.conflict === undefined)).toBe(true)
+    expect(output).toContain("import BaseImageView from './BaseImageView.vue'")
+    expect(output).toContain("import BaseVideoView from './BaseVideoView.vue'")
+    expect(output).not.toContain('import type')
+    expect(migrate('src/components/common/Probe.vue', output, { root }).findings).toEqual([])
+  })
+
+  test('promotes a same-source type import used by a runtime script value', () => {
+    const source = "import type { ref } from 'vue'\nconst count = ref(1)"
+    const { findings, output } = migrate('src/counter.ts', source)
+    expect(findings).toMatchObject([{ name: 'ref', kind: 'import', fixable: true }])
+    expect(output).toBe("import { ref } from 'vue'\nconst count = ref(1)")
+
+    const mixed = "import type { ref, Ref } from 'vue'\nconst count: Ref<number> = ref(1)"
+    expect(migrate('src/mixed.ts', mixed).output).toBe("import { ref, type Ref } from 'vue'\nconst count: Ref<number> = ref(1)")
+  })
+
+  test('upgrades an Options API type import and registers the component', () => {
+    const root = typeImportProject()
+    const source = [
+      '<script lang="ts">',
+      "import type BaseImageView from './BaseImageView.vue'",
+      'export default {}',
+      '</script>',
+      '<template><BaseImageView /></template>',
+    ].join('\n')
+    const { findings, output } = migrate('src/components/common/Probe.vue', source, { root })
+    expect(findings).toMatchObject([{ name: 'BaseImageView', fixable: true }])
+    expect(output).toContain("import BaseImageView from './BaseImageView.vue'")
+    expect(output).toContain('components: { BaseImageView }')
+    expect(migrate('src/components/common/Probe.vue', output, { root }).findings).toEqual([])
+  })
+
+  test('promotes a single named type import through an alias while keeping the relative source', () => {
+    const root = barrelProject()
+    const source = [
+      '<script setup lang="ts">',
+      "import type { XhsCoverResultItem } from './components'",
+      '</script>',
+      '<template><XhsCoverResultItem /></template>',
+    ].join('\n')
+    const { findings, output } = migrate('src/components/common/Probe.vue', source, { root })
+    expect(findings).toMatchObject([{ name: 'XhsCoverResultItem', fixable: true }])
+    expect(output).toContain("import { XhsCoverResultItem } from './components'")
+    expect(migrate('src/components/common/Probe.vue', output, { root }).findings).toEqual([])
+  })
+
+  test('keeps unrelated specifiers type-only in a mixed type import', () => {
+    const root = barrelProject()
+    const source = [
+      '<script setup lang="ts">',
+      "import type { BaseImageView, OtherType } from './components'",
+      'export type Shape = OtherType',
+      '</script>',
+      '<template><BaseImageView /></template>',
+    ].join('\n')
+    const { findings, output } = migrate('src/components/common/Probe.vue', source, { root })
+    expect(findings).toMatchObject([{ name: 'BaseImageView', fixable: true }])
+    expect(output).toContain("import { BaseImageView, type OtherType } from './components'")
+    expect(output.match(/import \{/g)).toHaveLength(1)
+    expect(migrate('src/components/common/Probe.vue', output, { root }).findings).toEqual([])
+
+    const script = /<script setup lang="ts">\n([\s\S]*?)<\/script>/.exec(output)![1]
+    const dir = temporaryProject({
+      'main.ts': script + '\nexport const component = BaseImageView\nexport type View = typeof component',
+      'components.ts': 'export const BaseImageView = {}\nexport type OtherType = { id: number }',
+    })
+    execFileSync(process.execPath, [
+      resolve('node_modules/typescript/bin/tsc'), '--ignoreConfig', '--noEmit', '--strict', '--skipLibCheck',
+      '--verbatimModuleSyntax', '--module', 'ESNext', '--moduleResolution', 'Bundler',
+      '--target', 'ES2022', 'main.ts',
+    ], { cwd: dir, stdio: 'pipe', timeout: 120_000 })
+  }, 120_000)
+
+  test('drops an inline type modifier only from the specifier that needs a value', () => {
+    const root = barrelProject()
+    const source = [
+      '<script setup lang="ts">',
+      "import { type BaseImageView, OtherValue } from './components'",
+      '</script>',
+      '<template><BaseImageView />{{ OtherValue }}</template>',
+    ].join('\n')
+    const { output } = migrate('src/components/common/Probe.vue', source, { root })
+    expect(output).toContain("import { BaseImageView, OtherValue } from './components'")
+    expect(output).not.toContain('type BaseImageView')
+    expect(migrate('src/components/common/Probe.vue', output, { root }).findings).toEqual([])
+  })
+
+  function conflictProject(files: Record<string, string> = {}): string {
+    return temporaryProject({
+      'tsconfig.json': tsconfig,
+      'components.d.ts': [
+        "declare module 'vue' {",
+        '  interface GlobalComponents {',
+        "    CreativeCanvasNode: typeof import('@/components/CreativeCanvasNode.vue').default",
+        "    LiveCutContentScore: typeof import('@/components/LiveCutContentScore.vue').default",
+        "    ImageGenerationInput: typeof import('@/components/ImageGenerationInput.vue').default",
+        '  }',
+        '}',
+      ].join('\n'),
+      'src/components/CreativeCanvasNode.vue': '<template><div /></template>',
+      'src/components/LiveCutContentScore.vue': '<template><div /></template>',
+      'src/components/ImageGenerationInput.vue': '<template><div /></template>',
+      'src/types.ts': 'export interface CreativeCanvasNode { id: number }\nexport interface ImageGenerationInput { value: string }',
+      ...files,
+    })
+  }
+
+  test('reports a type import from another module as a structured conflict', () => {
+    const root = conflictProject()
+    const source = [
+      '<script setup lang="ts">',
+      "import type { CreativeCanvasNode } from '../types'",
+      'const node: CreativeCanvasNode = { id: 1 }',
+      '</script>',
+      '<template><CreativeCanvasNode :node="node" /></template>',
+    ].join('\n')
+    const { findings, output } = migrate('src/pages/Canvas.vue', source, { root })
+    expect(findings).toMatchObject([{
+      name: 'CreativeCanvasNode', fixable: false,
+      conflict: { kind: 'type-import', local: 'CreativeCanvasNode', from: '../types', sameModule: false, alias: 'CreativeCanvasNodeType' },
+    }])
+    expect(findings[0].reason).toContain('import type { CreativeCanvasNode as CreativeCanvasNodeType } from \'../types\'')
+    expect(findings[0].suggestion).toContain("import CreativeCanvasNode from '@/components/CreativeCanvasNode.vue'")
+    expect(output).toBe(source)
+  })
+
+  test('reports a local type declaration as a structured conflict', () => {
+    const root = conflictProject()
+    const source = [
+      '<script setup lang="ts">',
+      'interface LiveCutContentScore { score: number }',
+      '</script>',
+      '<template><LiveCutContentScore /></template>',
+    ].join('\n')
+    const { findings, output } = migrate('src/pages/Live.vue', source, { root })
+    expect(findings).toMatchObject([{
+      name: 'LiveCutContentScore', fixable: false,
+      conflict: { kind: 'type-declaration', local: 'LiveCutContentScore', alias: 'LiveCutContentScoreType' },
+    }])
+    expect(findings[0].reason).toContain('LiveCutContentScoreType')
+    expect(output).toBe(source)
+  })
+
+  test('reports a default type import from another module as a structured conflict', () => {
+    const root = conflictProject()
+    const source = [
+      '<script setup lang="ts">',
+      "import type ImageGenerationInput from '../types'",
+      '</script>',
+      '<template><ImageGenerationInput /></template>',
+    ].join('\n')
+    const { findings } = migrate('src/pages/Detail.vue', source, { root })
+    expect(findings).toMatchObject([{
+      name: 'ImageGenerationInput', fixable: false,
+      conflict: { kind: 'type-import', from: '../types', alias: 'ImageGenerationInputType' },
+    }])
+  })
+
+  function elementPlusProject(options: { global?: string; manifest?: string; componentsDts?: string } = {}): string {
+    return temporaryProject({
+      'package.json': options.manifest ?? '{"dependencies":{"element-plus":"^2.11.0"}}',
+      'components.d.ts': options.componentsDts
+        ?? "declare module 'vue' { interface GlobalComponents { ElButton: typeof import('element-plus/es').ElButton } }",
+      'node_modules/element-plus/package.json': '{"name":"element-plus","version":"0.0.0","types":"es/index.d.ts"}',
+      ...options.global === undefined ? {} : { 'node_modules/element-plus/global.d.ts': options.global },
+      'node_modules/element-plus/es/index.d.ts': "export * from 'element-plus/es/components'\nexport declare const version: string",
+      'node_modules/element-plus/es/components/index.d.ts': "export * from './tree-select'\nexport * from './tree'\nexport * from './option-group'",
+      'node_modules/element-plus/es/components/tree-select/index.d.ts': 'export declare const ElTreeSelect: SFCWithInstall<unknown>',
+      'node_modules/element-plus/es/components/tree/index.d.ts': 'export declare const ElTree: SFCWithInstall<unknown>',
+      'node_modules/element-plus/es/components/option-group/index.d.ts': 'export declare const ElOptionGroup: SFCWithInstall<unknown>',
+    })
+  }
+
+  test('resolves Element Plus components missing from components.d.ts from verified package augmentations', () => {
+    const root = elementPlusProject({
+      global: [
+        "declare module 'vue' {",
+        '  export interface GlobalComponents {',
+        "    ElTreeSelect: typeof import('element-plus')['ElTreeSelect']",
+        "    ElTree: typeof import('element-plus')['ElTree']",
+        "    ElOptionGroup: typeof import('element-plus')['ElOptionGroup']",
+        '  }',
+        '}',
+      ].join('\n'),
+    })
+    const registry = loadRegistry(new Project({ root }))
+    expect(registry.components.get('ElTreeSelect')).toMatchObject({ from: 'element-plus', exportName: 'ElTreeSelect' })
+    expect(registry.components.get('el-option-group')).toMatchObject({ exportName: 'ElOptionGroup' })
+
+    const sources = {
+      'src/UploadToLibrary.vue': '<template><ElTreeSelect /></template>',
+      'src/TaxonomiesCategoryTreeSelect.vue': '<template><ElTreeSelect /></template>',
+      'src/TreePopover.vue': '<template><ElTree /></template>',
+      'src/TaxonomiesLabelSelect.vue': '<template><ElOptionGroup /></template>',
+    }
+    for (const [file, source] of Object.entries(sources)) {
+      const name = /<([A-Z]\w+)/.exec(source)![1]
+      const gated = migrate(file, source, { root })
+      expect(gated.findings).toMatchObject([{ name, fixable: false, reason: expect.stringContaining('--external-styles element-plus') }])
+      expect(gated.output).toBe(source)
+      const allowed = migrate(file, source, { root, externalStyles: ['element-plus'] })
+      expect(allowed.findings).toMatchObject([{ name, fixable: true }])
+      expect(allowed.output).toContain(`import { ${name} } from 'element-plus'`)
+      expect(migrate(file, allowed.output, { root, externalStyles: ['element-plus'] }).findings).toEqual([])
+    }
+  })
+
+  test('verifies Element Plus names against the installed package export graph', () => {
+    const root = elementPlusProject()
+    const registry = loadRegistry(new Project({ root }))
+    expect([...registry.components.keys()]).toEqual(expect.arrayContaining([
+      'ElTreeSelect', 'ElTree', 'ElOptionGroup', 'el-tree-select', 'el-tree', 'el-option-group',
+    ]))
+    expect(registry.components.has('version')).toBe(false)
+
+    const missing = migrate('src/Unknown.vue', '<template><ElMissing /></template>', { root })
+    expect(missing.findings).toMatchObject([{ name: 'ElMissing', fixable: false, reason: expect.stringContaining('missing from the registry') }])
+  })
+
+  test('accepts an ElementPlusResolver configuration as project evidence', () => {
+    const root = elementPlusProject({
+      manifest: '{"dependencies":{"vue":"^3.0.0"}}',
+      componentsDts: "declare module 'vue' { interface GlobalComponents { Panel: typeof import('./src/Panel.vue').default } }",
+    })
+    mkdirSync(resolve(root, 'src'), { recursive: true })
+    writeFileSync(resolve(root, 'src/Panel.vue'), '<template><div /></template>')
+    writeFileSync(resolve(root, 'vite.config.ts'), [
+      "import { ElementPlusResolver } from 'unplugin-vue-components/resolvers'",
+      'export default { plugins: [ElementPlusResolver()] }',
+    ].join('\n'))
+    expect(loadRegistry(new Project({ root })).components.has('ElTreeSelect')).toBe(true)
+  })
+
+  function rewriteProject(): string {
+    return temporaryProject({
+      'tsconfig.json': tsconfig,
+      'components.d.ts': [
+        "declare module 'vue' {",
+        '  interface GlobalComponents {',
+        "    AnotherLongComponentName: typeof import('@/components/common/components').AnotherLongComponentName",
+        "    VeryLongComponentNameOne: typeof import('@/components/common/components').VeryLongComponentNameOne",
+        "    VeryLongComponentNameTwo: typeof import('@/components/common/components').VeryLongComponentNameTwo",
+        '  }',
+        '}',
+      ].join('\n'),
+      'src/components/common/components.ts': [
+        'export const AnotherLongComponentName = {}',
+        'export const VeryLongComponentNameOne = {}',
+        'export const VeryLongComponentNameTwo = {}',
+        'export type SomeOtherTypeLongName = { id: number }',
+      ].join('\n'),
+    })
+  }
+
+  test('keeps a new type import separate when promoting a type declaration', () => {
+    const source = "import type { ref } from 'vue'\nconst count = ref(1)\ntype R = VueRef<number>"
+    const { findings, output } = migrate('src/promote.ts', source)
+    expect(findings).toMatchObject([{ name: 'ref', fixable: true }, { name: 'VueRef', fixable: true }])
+    expect(output).toBe("import { ref } from 'vue'\nimport type { Ref as VueRef } from 'vue'\nconst count = ref(1)\ntype R = VueRef<number>")
+    expect(output).not.toContain('{ ref, Ref as VueRef }')
+
+    const dir = temporaryProject({ 'main.ts': output + '\nexport type Result = VueRef<number>' })
+    typecheckVerbatim(dir)
+  }, 120_000)
+
+  test('preserves an inline type drop when a long import is reflowed', () => {
+    const root = rewriteProject()
+    const source = [
+      '<script setup lang="ts">',
+      "import { type VeryLongComponentNameOne, AnotherLongComponentName } from '@/components/common/components'",
+      '</script>',
+      '<template><VeryLongComponentNameOne /><VeryLongComponentNameTwo /></template>',
+    ].join('\n')
+    const { output } = migrate('src/components/common/Probe.vue', source, { root })
+    expect(output).toMatch(/import \{\n  VeryLongComponentNameOne,/)
+    expect(output).not.toContain('type VeryLongComponentNameOne')
+    expect(output).toContain('VeryLongComponentNameTwo')
+  })
+
+  test('preserves kept inline type specifiers when a long import is reflowed', () => {
+    const root = rewriteProject()
+    const source = [
+      '<script setup lang="ts">',
+      "import type { VeryLongComponentNameOne, SomeOtherTypeLongName } from '@/components/common/components'",
+      'export type Shape = SomeOtherTypeLongName',
+      '</script>',
+      '<template><VeryLongComponentNameOne /><VeryLongComponentNameTwo /></template>',
+    ].join('\n')
+    const { output } = migrate('src/components/common/Probe.vue', source, { root })
+    expect(output).toMatch(/import \{\n  VeryLongComponentNameOne,\n  type SomeOtherTypeLongName,/)
+    expect(output).not.toMatch(/import \{\n  VeryLongComponentNameOne,\n  SomeOtherTypeLongName/)
+
+    const script = /<script setup lang="ts">\n([\s\S]*?)<\/script>/.exec(output)![1]
+    const dir = temporaryProject({
+      'main.ts': script.replaceAll('@/components/common/components', './components'),
+      'components.ts': [
+        'export const VeryLongComponentNameOne = {}',
+        'export const VeryLongComponentNameTwo = {}',
+        'export type SomeOtherTypeLongName = { id: number }',
+      ].join('\n'),
+    })
+    typecheckVerbatim(dir)
+  }, 120_000)
+
+  test('keeps a blocked specifier type-only when a sibling specifier is promoted', () => {
+    const root = temporaryProject({
+      'auto-imports.d.ts': "export {}\ndeclare global { const useWidget: typeof import('some-ui-kit').useWidget }",
+      'components.d.ts': "declare module 'vue' { interface GlobalComponents { ThirdPartyCard: typeof import('some-ui-kit').ThirdPartyCard } }",
+    })
+    const source = [
+      '<script setup lang="ts">',
+      "import type { ThirdPartyCard, useWidget } from 'some-ui-kit'",
+      'useWidget()',
+      '</script>',
+      '<template><ThirdPartyCard /></template>',
+    ].join('\n')
+    const { findings, output } = migrate('src/Widget.vue', source, { root })
+    expect(findings).toMatchObject([
+      { name: 'useWidget', fixable: true },
+      { name: 'ThirdPartyCard', fixable: false, reason: expect.stringContaining('--external-styles some-ui-kit') },
+    ])
+    expect(findings[1].conflict).toBeUndefined()
+    expect(output).toBe([
+      '<script setup lang="ts">',
+      "import { type ThirdPartyCard, useWidget } from 'some-ui-kit'",
+      'useWidget()',
+      '</script>',
+      '<template><ThirdPartyCard /></template>',
+    ].join('\n'))
+
+    const allowed = migrate('src/Widget.vue', source, { root, externalStyles: ['some-ui-kit'] })
+    expect(allowed.findings.every(finding => finding.fixable)).toBe(true)
+    expect(allowed.output).toContain("import { ThirdPartyCard, useWidget } from 'some-ui-kit'")
+  })
+
+  test('keeps package subpaths distinct when promoting and reusing imports', () => {
+    const root = temporaryProject({
+      'tsconfig.json': tsconfig,
+      'auto-imports.d.ts': "export {}\ndeclare global { const definePage: typeof import('vue-router/experimental').definePage }",
+      'components.d.ts': "declare module 'vue' { interface GlobalComponents { RouterLink: typeof import('vue-router').RouterLink } }",
+    })
+    const promoteSource = "import type { definePage } from 'vue-router'\ndefinePage()"
+    const promoted = migrate('src/routes.ts', promoteSource, { root })
+    expect(promoted.findings).toMatchObject([{
+      name: 'definePage', fixable: false,
+      conflict: { kind: 'type-import', from: 'vue-router', sameModule: false },
+    }])
+    expect(promoted.output).toBe(promoteSource)
+
+    const reuseSource = [
+      '<script lang="ts">',
+      "import { RouterLink } from 'vue-router/experimental'",
+      'export default {}',
+      '</script>',
+      '<template><RouterLink /></template>',
+    ].join('\n')
+    const reused = migrate('src/Link.vue', reuseSource, { root })
+    expect(reused.findings).toMatchObject([{
+      name: 'RouterLink', fixable: false,
+      conflict: { kind: 'value-binding', from: 'vue-router/experimental' },
+    }])
+    expect(reused.findings[0].reason).toContain('Resolve the name clash')
+    expect(reused.output).toBe(reuseSource)
+  })
+
+  test('normalizes configured package subpaths when comparing import sources', () => {
+    const source = [
+      '<script setup lang="ts">',
+      'import type { ElButton } from "element-plus/es"',
+      '</script>',
+      '<template><ElButton /></template>',
+    ].join('\n')
+    const { output } = migrate('src/El.vue', source, { externalStyles: ['element-plus'] })
+    expect(output).toContain('import { ElButton } from "element-plus/es"')
+    expect(output).not.toContain('import type')
+  })
+
+  test('explains a same-source type import that imports a different name', () => {
+    const root = barrelProject()
+    const source = [
+      '<script setup lang="ts">',
+      "import type { OtherType as BaseImageView } from './components'",
+      '</script>',
+      '<template><BaseImageView /></template>',
+    ].join('\n')
+    const { findings, output } = migrate('src/components/common/Probe.vue', source, { root })
+    expect(findings).toMatchObject([{
+      name: 'BaseImageView', fixable: false,
+      conflict: { kind: 'type-import', from: './components', sameModule: true, alias: 'BaseImageViewType' },
+    }])
+    expect(findings[0].reason).toContain("brings in 'OtherType'")
+    expect(findings[0].reason).toContain('BaseImageViewType')
+    expect(output).toBe(source)
+  })
+
+  test('treats declared submodule paths as repository owners for import paths', () => {
+    const root = temporaryProject({
+      '.gitmodules': '[submodule "commons"]\n  path = src/commons\n',
+      'tsconfig.json': tsconfig,
+      'src/commons/menus/a.ts': 'export const a = 1',
+      'src/commons/menus/b.ts': 'export const b = 2',
+      'src/host.ts': 'export const host = 1',
+    })
+    const project = new Project({ root })
+    expect(project.repositoryRoot(resolve(root, 'src/commons/menus/b.ts'))).toBe(resolve(root, 'src/commons'))
+    expect(project.aliasFor(resolve(root, 'src/commons/menus/a.ts'), false, resolve(root, 'src/commons/menus/b.ts'))).toBe('./a')
+    expect(project.crossRepositoryImport(resolve(root, 'src/commons/menus/b.ts'), resolve(root, 'src/host.ts'))).toBe(true)
+    expect(project.crossRepositoryImport(resolve(root, 'src/host.ts'), resolve(root, 'src/commons/menus/a.ts'))).toBe(false)
+  })
+
+  test('does not invent Element Plus entries without project or registry evidence', () => {
+    const root = elementPlusProject({
+      manifest: '{"dependencies":{"vue":"^3.0.0"}}',
+      componentsDts: "declare module 'vue' { interface GlobalComponents { Panel: typeof import('./src/Panel.vue').default } }",
+    })
+    mkdirSync(resolve(root, 'src'), { recursive: true })
+    writeFileSync(resolve(root, 'src/Panel.vue'), '<template><div /></template>')
+    expect(loadRegistry(new Project({ root })).components.has('ElTreeSelect')).toBe(false)
+  })
+})

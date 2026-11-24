@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { parseSync } from 'oxc-parser'
 import type { Node } from 'oxc-parser'
 import { walk } from 'oxc-walker'
-import { dirname, resolve } from 'pathe'
+import { dirname, join, resolve } from 'pathe'
 import { globSync } from 'tinyglobby'
 import { isFile, Project } from './project'
 
@@ -57,13 +57,13 @@ function importType(node: Node | null | undefined): { from: string; exportName: 
   }
 }
 
-function discovery(root: string, explicit: string | undefined, basename: string): string | undefined {
+function discovery(root: string, explicit: string | undefined, basename: string, excluded?: ReadonlySet<string>): string | undefined {
   if (explicit !== undefined) {
     const file = resolve(root, explicit)
     return isFile(file) ? file : undefined
   }
   return [basename, `src/${basename}`, ...globSync(`src/*.${basename}`, { cwd: root }).sort()]
-    .map(file => resolve(root, file)).find(isFile)
+    .map(file => resolve(root, file)).find(file => !excluded?.has(file) && isFile(file))
 }
 
 interface DumpItem {
@@ -102,7 +102,9 @@ export function assertRegistryReady(project: Project, registry: Registry): void 
         + "or disable imports via --category or mode: { imports: 'off' }.")
     }
   }
-  if ((modes.components !== 'off' || modes.directives !== 'off') && !registry.sources.components) {
+  const requiresComponentRegistry = modes.directives !== 'off'
+    || (modes.components !== 'off' && (!options.reportUnknownComponents || options.componentsDts !== undefined))
+  if (requiresComponentRegistry && !registry.sources.components) {
     throw new Error('Missing components registry (components.d.ts). '
       + (options.componentsDts !== undefined ? 'Configured path: ' + resolve(root, options.componentsDts) + '. ' : '')
       + 'Generate it with unplugin-vue-components before scanning, set componentsDts (CLI --components-dts), '
@@ -126,7 +128,143 @@ export function resolverStylePackage(entry: ImportEntry): string | undefined {
     entry.from === pkg || entry.from.startsWith(pkg + '/'))
 }
 
-export function loadRegistry(project: Project): Registry {
+function dtsProgram(file: string) {
+  const result = parseSync(file, readFileSync(file, 'utf8'), { lang: 'dts' })
+  if (result.errors.length) throw new Error(`Could not parse ${file}: ${result.errors[0].message}`)
+  return result.program
+}
+
+/** Component names declared by a Volar-style global augmentation shipped with a UI package. */
+function augmentationComponents(file: string): string[] {
+  const components = new Set<string>()
+  walk(dtsProgram(file), {
+    enter(node) {
+      if (node.type !== 'TSInterfaceDeclaration' || node.id.name !== 'GlobalComponents') return
+      for (const member of node.body.body) {
+        if (member.type !== 'TSPropertySignature' || member.computed) continue
+        const name = staticName(member.key)
+        if (name) components.add(name)
+      }
+    },
+  })
+  return [...components]
+}
+
+function packageTypes(root: string): string | undefined {
+  let manifest: { types?: unknown; typings?: unknown; exports?: unknown }
+  try { manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) } catch { return }
+  const fromExports = (value: unknown): unknown => {
+    if (typeof value === 'string') return value
+    if (!value || typeof value !== 'object') return
+    const record = value as Record<string, unknown>
+    if (record['.'] !== undefined) return fromExports(record['.'])
+    return record.types ?? record.import ?? record.default
+  }
+  for (const candidate of [manifest.types, manifest.typings, fromExports(manifest.exports), 'es/index.d.ts', 'dist/index.d.ts']) {
+    if (typeof candidate !== 'string') continue
+    const file = resolve(root, candidate)
+    if (isFile(file)) return file
+  }
+}
+
+function resolveDeclaration(root: string, from: string, specifier: string): string | undefined {
+  if (specifier.startsWith('.')) {
+    const base = resolve(dirname(from), specifier)
+    return [base.replace(/\.js$/, '.d.ts'), base + '.d.ts', join(base, 'index.d.ts'), base + '.ts'].find(isFile)
+  }
+  if (specifier === 'element-plus') return packageTypes(root)
+  if (!specifier.startsWith('element-plus/')) return
+  const base = join(root, specifier.slice('element-plus/'.length))
+  return [base.replace(/\.mjs$/, '.d.ts'), base + '.d.ts', join(base, 'index.d.ts'), base + '.ts'].find(isFile)
+}
+
+/** Component-like declaration types used by UI packages, including Element Plus `SFCWithInstall`. */
+function componentType(node: Node | null | undefined): boolean {
+  if (!node) return false
+  if (node.type === 'TSTypeReference') {
+    const name = node.typeName.type === 'Identifier' ? node.typeName.name
+      : node.typeName.type === 'TSQualifiedName' ? node.typeName.right.name : undefined
+    return !!name && /(?:SFCWithInstall|DefineComponent|FunctionalComponent)$/.test(name)
+  }
+  if (node.type === 'TSIntersectionType') return node.types.some(componentType)
+  if (node.type === 'TSParenthesizedType') return componentType(node.typeAnnotation)
+  return false
+}
+
+/**
+ * Collect component names the package really exports from its components directory.
+ * Re-exports are followed, so a name here is backed by the installed package rather than a name guess.
+ */
+function componentExports(file: string, root: string, seen: Set<string>, names = new Set<string>()): Set<string> {
+  if (seen.has(file) || seen.size > 400) return names
+  seen.add(file)
+  const componentsDir = join(root, 'es', 'components')
+  const withinComponents = file === componentsDir || file.startsWith(componentsDir + '/')
+  for (const statement of dtsProgram(file).body) {
+    if (statement.type === 'ExportAllDeclaration') {
+      const target = resolveDeclaration(root, file, statement.source.value)
+      if (target) componentExports(target, root, seen, names)
+      continue
+    }
+    if (statement.type !== 'ExportNamedDeclaration' || !withinComponents) continue
+    const declaration = statement.declaration
+    if (declaration?.type !== 'VariableDeclaration') continue
+    for (const item of declaration.declarations) {
+      if (item.id.type === 'Identifier' && componentType(item.id.typeAnnotation?.typeAnnotation)) names.add(item.id.name)
+    }
+  }
+  return names
+}
+
+const elementPlusComponentCache = new Map<string, string[] | undefined>()
+
+/** Verified Element Plus component exports for one installed package root. */
+function elementPlusComponents(root: string): string[] | undefined {
+  if (elementPlusComponentCache.has(root)) return elementPlusComponentCache.get(root)
+  let names: string[] | undefined
+  try {
+    const globalDts = resolve(root, 'global.d.ts')
+    if (isFile(globalDts)) {
+      const declared = augmentationComponents(globalDts)
+      if (declared.length) names = declared
+    }
+    names ??= (() => {
+      const entry = packageTypes(root)
+      return entry ? [...componentExports(entry, root, new Set())] : undefined
+    })()
+  } catch {
+    // Unreadable package declarations cannot prove that a name exists.
+  }
+  elementPlusComponentCache.set(root, names)
+  return names
+}
+
+/**
+ * Fill components missing from a hand-maintained `components.d.ts` from the installed Element Plus
+ * package. Requires project evidence and verified package exports; style gating stays in analysis.
+ */
+function elementPlusFallback(project: Project, registry: Registry): void {
+  if (project.modes.components === 'off') return
+  const mapped = [...registry.components.values(), ...registry.directives.values()]
+    .some(entry => !entry.filePath && (entry.from === 'element-plus' || entry.from.startsWith('element-plus/')))
+  if (!mapped && !project.declaresElementPlus()) return
+  const root = project.resolvePackageRoot('element-plus')
+  const names = root ? elementPlusComponents(root) : undefined
+  if (!root || !names) return
+  const ignored = new Set((project.options.ignoreComponents ?? [])
+    .flatMap(name => [name, kebabCase(name), pascalCase(name)]))
+  for (const name of names.sort()) {
+    if (!/^El[A-Z]/.test(name) || ignored.has(name)) continue
+    const pascalName = pascalCase(name)
+    const kebabName = kebabCase(pascalName)
+    if (registry.components.has(pascalName) || registry.components.has(kebabName)) continue
+    const entry: ComponentEntry = { from: 'element-plus', exportName: name, local: name, pascalName, kebabName }
+    registry.components.set(pascalName, entry)
+    registry.components.set(kebabName, entry)
+  }
+}
+
+export function loadRegistry(project: Project, discover = true, excludeFiles?: ReadonlySet<string>): Registry {
   const { root, options } = project
   const registry: Registry = { sources: {}, imports: new Map(), components: new Map(), directives: new Map() }
   const packages = { 'element-plus/es': 'element-plus', 'ant-design-vue/es': 'ant-design-vue', ...options.packageSpecifiers }
@@ -147,16 +285,17 @@ export function loadRegistry(project: Project): Registry {
   }
 
   if (project.modes.imports !== 'off') {
+    const defaultDump = resolve(root, '.unimport-items.json')
     const dump = options.unimportItems !== undefined
       ? resolve(root, options.unimportItems)
-      : resolve(root, '.unimport-items.json')
-    if (isFile(dump)) {
+      : discover && options.importsDts === undefined && !excludeFiles?.has(defaultDump) ? defaultDump : undefined
+    if (dump && isFile(dump)) {
       for (const item of readDump(dump)) {
         if (!item.disabled) addImport(dump, item.as ?? item.name, item.from, item.name, item.type)
       }
       registry.sources.imports = dump
-    } else if (options.unimportItems === undefined) {
-      const file = discovery(root, options.importsDts, 'auto-imports.d.ts')
+    } else if (options.unimportItems === undefined && (discover || options.importsDts !== undefined)) {
+      const file = discovery(root, options.importsDts, 'auto-imports.d.ts', excludeFiles)
       if (file) {
         registry.sources.imports = file
         walk(parse(file), {
@@ -185,7 +324,8 @@ export function loadRegistry(project: Project): Registry {
   }
 
   if (project.modes.components === 'off' && project.modes.directives === 'off') return registry
-  const file = discovery(root, options.componentsDts, 'components.d.ts')
+  if (!discover && options.componentsDts === undefined) return registry
+  const file = discovery(root, options.componentsDts, 'components.d.ts', excludeFiles)
   if (!file) return registry
   registry.sources.components = file
   walk(parse(file), {
@@ -193,12 +333,13 @@ export function loadRegistry(project: Project): Registry {
       if (node.type === 'TSModuleDeclaration' && !node.global
         && !['vue', '@vue/runtime-core'].includes(staticName(node.id) ?? '')) this.skip()
       if (node.type !== 'TSInterfaceDeclaration'
-        || !['GlobalComponents', 'GlobalDirectives', 'ComponentCustomDirectives'].includes(node.id.name)) return
+        || !['GlobalComponents', 'GlobalDirectives', 'ComponentCustomDirectives', 'ComponentCustomProperties'].includes(node.id.name)) return
       for (const prop of node.body.body) {
         if (prop.type !== 'TSPropertySignature' || prop.computed) continue
         const key = staticName(prop.key)
         const ref = importType(prop.typeAnnotation?.typeAnnotation)
         if (!key || !ref) continue
+        if (node.id.name === 'ComponentCustomProperties' && !/^v[A-Z]/.test(key)) continue
         if (node.id.name !== 'GlobalComponents' || /^v[A-Z]/.test(key)) {
           const name = kebabCase(key.replace(/^v(?=[A-Z])/, '').replace(/^v-/, ''))
           const local = `v${pascalCase(name)}`
@@ -215,5 +356,6 @@ export function loadRegistry(project: Project): Registry {
       }
     },
   })
+  elementPlusFallback(project, registry)
   return registry
 }

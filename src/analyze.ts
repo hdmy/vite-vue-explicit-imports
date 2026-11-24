@@ -3,13 +3,18 @@ import { createRequire } from 'node:module'
 import { compileScript, compileTemplate, invalidateTypeCache, parse, registerTS } from '@vue/compiler-sfc'
 import type { SFCDescriptor } from '@vue/compiler-sfc'
 import { parseSync } from 'oxc-parser'
-import type { Node, ObjectExpression, Program } from 'oxc-parser'
+import type {
+  ImportDeclaration, ImportDefaultSpecifier, ImportNamespaceSpecifier, ImportSpecifier, Node, ObjectExpression, Program,
+} from 'oxc-parser'
 import { isReferenceIdentifier, parseAndWalk, ScopeTracker, ScopeTrackerImport, walk } from 'oxc-walker'
-import { join, resolve } from 'pathe'
+import { basename, dirname, join, relative, resolve } from 'pathe'
 import { isFile, Project, SOURCE_EXTENSIONS } from './project'
 import { kebabCase, pascalCase, resolverStylePackage, staticName } from './registry'
 import type { ImportEntry, Registry } from './registry'
-import type { Category, Finding } from './types'
+import { scanStatus } from './report'
+import type {
+  Category, DiagnosticCode, DiagnosticSeverity, Finding, ImportConflict, ScanDiagnostic, ScanStatus,
+} from './types'
 
 const UNRESOLVED_METADATA = 'Vue script metadata or externally imported prop types could not be resolved. Verify this template usage manually.'
 const MACROS = new Set([
@@ -23,18 +28,39 @@ export interface ImportRequest {
   type: boolean
 }
 
+/** Deterministic in-place rewrite of an existing type-only import into a runtime one. */
+export interface ImportUpgrade {
+  /** Script-relative start of the import declaration this edit belongs to. */
+  declarationStart?: number
+  /** Remove the `type` keyword from a whole `import type` declaration. */
+  declarationType?: { start: number; end: number }
+  /** Specifiers that keep their type-only meaning through an inline `type` modifier. */
+  keepType?: { start: number }[]
+  /** Inline `type` modifiers to remove from individual specifiers. */
+  dropType?: { start: number; end: number; specifier?: number }[]
+}
+
 export interface ScriptTarget {
   start: number
   end: number
   program: Program
   requests: ImportRequest[]
-  registration?: { options: ObjectExpression; components?: ObjectExpression; names: string[] }
+  upgrades?: ImportUpgrade[]
+  registration?: {
+    options: ObjectExpression
+    components?: ObjectExpression
+    componentNames: string[]
+    directives?: ObjectExpression
+    directiveEntries: string[]
+  }
 }
 
 export interface Analysis {
   file: string
   source: string
   findings: Finding[]
+  status: ScanStatus
+  diagnostics: ScanDiagnostic[]
   scripts: ScriptTarget[]
   createSetup?: { lang: 'ts' | 'js'; requests: ImportRequest[] }
 }
@@ -45,7 +71,81 @@ interface ParsedScript {
   bindings: Set<string>
 }
 
-function parseScript(content: string, filename: string, start: number): ParsedScript | undefined {
+type ImportBindingSpecifier = ImportSpecifier | ImportDefaultSpecifier | ImportNamespaceSpecifier
+
+interface ImportBinding {
+  script: ParsedScript
+  declaration: ImportDeclaration
+  specifier: ImportBindingSpecifier
+  source: string
+  local: string
+  imported: string
+  typeOnly: boolean
+}
+
+function importedName(specifier: ImportBindingSpecifier): string {
+  if (specifier.type === 'ImportDefaultSpecifier') return 'default'
+  if (specifier.type === 'ImportNamespaceSpecifier') return '*'
+  return specifier.imported.type === 'Identifier' ? specifier.imported.name : String(specifier.imported.value)
+}
+
+function collectImportBindings(scripts: ParsedScript[]): {
+  byName: Map<string, ImportBinding>
+  bySpecifier: Map<Node, ImportBinding>
+} {
+  const byName = new Map<string, ImportBinding>()
+  const bySpecifier = new Map<Node, ImportBinding>()
+  for (const script of scripts) {
+    for (const statement of script.target.program.body) {
+      if (statement.type !== 'ImportDeclaration') continue
+      for (const specifier of statement.specifiers) {
+        const binding: ImportBinding = {
+          script, declaration: statement, specifier, source: statement.source.value,
+          local: specifier.local.name, imported: importedName(specifier),
+          typeOnly: statement.importKind === 'type'
+            || (specifier.type === 'ImportSpecifier' && specifier.importKind === 'type'),
+        }
+        bySpecifier.set(specifier, binding)
+        if (!byName.has(binding.local)) byName.set(binding.local, binding)
+      }
+    }
+  }
+  return { byName, bySpecifier }
+}
+
+const withoutComments = (text: string) => text.replace(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g, comment => ' '.repeat(comment.length))
+
+/** Plan a rewrite that turns only the needed specifiers of one declaration into runtime values. */
+function upgradeEdit(scriptStart: number, source: string, declaration: ImportDeclaration,
+  needed: Set<ImportBindingSpecifier>): ImportUpgrade | undefined {
+  if (declaration.importKind === 'type') {
+    const first = declaration.specifiers[0]
+    const head = withoutComments(source.slice(scriptStart + declaration.start,
+      scriptStart + (first?.start ?? declaration.source.start)))
+    const match = /^import(\s+)type([ \t]*)/.exec(head)
+    if (!match) return undefined
+    const remaining = declaration.specifiers.filter(specifier => !needed.has(specifier))
+    // A type-only default or namespace specifier cannot keep its meaning through an inline modifier.
+    if (remaining.some(specifier => specifier.type !== 'ImportSpecifier')) return undefined
+    const start = declaration.start + 'import'.length + match[1].length
+    return {
+      declarationStart: declaration.start,
+      declarationType: { start, end: start + 'type'.length + match[2].length },
+      keepType: remaining.map(specifier => ({ start: specifier.start })),
+    }
+  }
+  const dropType: { start: number; end: number; specifier: number }[] = []
+  for (const specifier of needed) {
+    if (specifier.type !== 'ImportSpecifier' || specifier.importKind !== 'type') return undefined
+    const match = /^(\s*)type([ \t]*)/.exec(source.slice(scriptStart + specifier.start, scriptStart + specifier.imported.start))
+    if (!match) return undefined
+    const start = specifier.start + match[1].length
+    dropType.push({ start, end: start + 'type'.length + match[2].length, specifier: specifier.start })
+  }
+  return dropType.length ? { declarationStart: declaration.start, dropType } : undefined
+}
+
+function parseScript(content: string, filename: string, start: number, onError: (message: string, offset?: number) => void): ParsedScript | undefined {
   const scope = new ScopeTracker({ preserveExitedScopes: true })
   const names = new Set<string>()
   const result = parseAndWalk(content, filename, {
@@ -55,7 +155,10 @@ function parseScript(content: string, filename: string, start: number): ParsedSc
       if (node.type === 'Identifier') names.add(node.name)
     },
   })
-  if (result.errors.length) return
+  if (result.errors.length) {
+    for (const error of result.errors) onError(error.message, error.labels[0] && start + error.labels[0].start)
+    return
+  }
   const bindings = new Set([...names].filter(name => scope.isDeclared(name)))
   scope.freeze()
   return { target: { start, end: start + content.length, program: result.program, requests: [] }, scope, bindings }
@@ -170,7 +273,7 @@ function registerProjectTypeScript(project: Project): void {
 
 function scriptMetadata(descriptor: SFCDescriptor, project: Project, normal?: ParsedScript, setup?: ParsedScript) {
   let metadata: NonNullable<NonNullable<Parameters<typeof compileTemplate>[0]['compilerOptions']>['bindingMetadata']> = {}
-  let unresolvedMetadata = false
+  let metadataError: string | undefined
   const dependencies = new Set<string>()
   try {
     const declaration = normal?.target.program.body.find(node => node.type === 'ExportDefaultDeclaration')?.declaration
@@ -204,8 +307,8 @@ function scriptMetadata(descriptor: SFCDescriptor, project: Project, normal?: Pa
       metadata = compiled.bindings ?? {}
       for (const file of compiled.deps ?? []) dependencies.add(file)
     }
-  } catch {
-    unresolvedMetadata = true
+  } catch (error) {
+    metadataError = error instanceof Error ? error.message : String(error)
     if (setup) for (const name of setupProps(setup.target.program)) metadata[name] = 'props' as typeof metadata[string]
   } finally {
     // The compiler caches imported scopes and tsconfigs across analyses, including dev transforms.
@@ -218,7 +321,7 @@ function scriptMetadata(descriptor: SFCDescriptor, project: Project, normal?: Pa
       }
     }
   }
-  return { metadata, unresolvedMetadata }
+  return { metadata, metadataError }
 }
 
 export function formatImport(request: ImportRequest, quote = "'"): string {
@@ -235,41 +338,99 @@ export function namedSpecifier({ exportName, local }: ImportRequest): string {
 
 export function analyzeFile(file: string, source: string, project: Project, registry: Registry): Analysis {
   file = resolve(project.root, file)
-  const analysis: Analysis = { file, source, findings: [], scripts: [] }
+  const analysis: Analysis = { file, source, findings: [], scripts: [], status: 'complete', diagnostics: [] }
+  const diagnose = (code: DiagnosticCode, severity: DiagnosticSeverity, message: string, offset?: number, detail?: string) => {
+    const lines = offset === undefined ? undefined : source.slice(0, offset).split(/\r\n|\n|\r/)
+    analysis.diagnostics.push({ code, severity, message, file, detail,
+      ...(lines && { line: lines.length, column: lines.at(-1)!.length + 1 }) })
+  }
+  const syntax = (code: DiagnosticCode, error: string | { message: string; loc?: { start: { offset: number } } }, base = 0) => {
+    const offset = typeof error === 'string' ? undefined : error.loc?.start.offset
+    diagnose(code, 'error', typeof error === 'string' ? error : error.message, offset === undefined ? undefined : base + offset)
+  }
+  const scriptError = (message: string, offset?: number) => diagnose('script-parse-error', 'error', message, offset)
   if (!SOURCE_EXTENSIONS.test(file)) return analysis
   const isVue = file.endsWith('.vue')
-  const sfc = isVue ? parse(source, { filename: file, ignoreEmpty: false }) : undefined
-  if (sfc?.errors.length) return analysis
+  const isCustomElement = project.options.isCustomElement
+  const sfc = isVue ? parse(source, { filename: file, ignoreEmpty: false, templateParseOptions: { isCustomElement } }) : undefined
+  if (sfc?.errors.length) {
+    for (const error of sfc.errors) syntax('sfc-parse-error', error)
+    analysis.status = 'failed'
+    return analysis
+  }
   const descriptor = sfc?.descriptor
 
   const selfClosing = (block: SFCDescriptor['script']) => !!block
     && block.loc.start.offset === block.loc.end.offset
     && source.slice(block.loc.start.offset - 2, block.loc.start.offset) === '/>'
   const selfClosingSetup = selfClosing(descriptor?.scriptSetup ?? null)
-  const parseBlock = (block: SFCDescriptor['script']) => block && !block.src && !selfClosing(block)
-    && ['js', 'jsx', 'ts', 'tsx'].includes(block.lang ?? 'js')
-    ? parseScript(block.content, `${file}.${block.lang ?? 'js'}`, block.loc.start.offset)
+  const unsupported = (block: { src?: string; lang?: string; loc: { start: { offset: number } } },
+    tag: string, languages: string[]) => {
+    if (block.src === undefined && (block.lang === undefined || languages.includes(block.lang))) return false
+    diagnose('unsupported-block', 'warning', block.src !== undefined
+      ? `External <${tag}> source cannot be scanned.` : `Unsupported <${tag}> language: ${block.lang}.`, block.loc.start.offset)
+    return true
+  }
+  const parseBlock = (block: SFCDescriptor['script']) => block
+    && !unsupported(block, 'script', ['js', 'jsx', 'ts', 'tsx']) && !selfClosing(block)
+    ? parseScript(block.content, `${file}.${block.lang ?? 'js'}`, block.loc.start.offset, scriptError)
     : undefined
-  const normal = descriptor ? parseBlock(descriptor.script) : parseScript(source, file, 0)
+  const normal = descriptor ? parseBlock(descriptor.script) : parseScript(source, file, 0, scriptError)
   const setup = descriptor ? parseBlock(descriptor.scriptSetup) : undefined
   const scripts = [normal, setup].filter(script => script !== undefined)
   analysis.scripts = scripts.map(script => script.target)
+  const { byName: scriptImports, bySpecifier: importSpecifiers } = collectImportBindings(scripts)
+  const declaredTypes = new Set<string>()
+  for (const script of scripts) for (const statement of script.target.program.body) {
+    const node = statement.type === 'ExportNamedDeclaration' ? statement.declaration : statement
+    if (node?.type === 'TSInterfaceDeclaration' || node?.type === 'TSTypeAliasDeclaration') declaredTypes.add(node.id.name)
+  }
 
-  const pending = new Map<string, {
+  const STYLE_FREE_PACKAGES = new Set(['vue', 'vue-router'])
+  const packageRoot = (specifier: string) => specifier.startsWith('@')
+    ? specifier.split('/').slice(0, 2).join('/')
+    : specifier.split('/')[0]
+  // Aligns with registry package normalization; subpaths stay distinct unless explicitly mapped.
+  const packageSpecifiers = { 'element-plus/es': 'element-plus', 'ant-design-vue/es': 'ant-design-vue', ...project.options.packageSpecifiers }
+  const normalizedSpecifier = (specifier: string) => Object.hasOwn(packageSpecifiers, specifier)
+    ? packageSpecifiers[specifier as keyof typeof packageSpecifiers] : specifier
+  const sameSource = (source: string, entry: ImportEntry) => {
+    if (!entry.filePath) return normalizedSpecifier(source) === normalizedSpecifier(entry.from)
+    const resolved = project.resolveLocal(source, dirname(file))
+    return !!resolved && project.sameFile(resolved, entry.filePath)
+  }
+  const reuseImport = (entry: ImportEntry, script: ParsedScript | undefined) => !!script?.target.program.body.some(statement =>
+    statement.type === 'ImportDeclaration' && statement.importKind !== 'type'
+    && sameSource(statement.source.value, entry)
+    && statement.specifiers.some(specifier => specifier.local.name === entry.local
+      && (specifier.type !== 'ImportSpecifier' || specifier.importKind !== 'type')
+      && importedName(specifier) === entry.exportName))
+  type RegisterAction = { kind: 'components' | 'directives'; entry: string; label: string }
+  type PendingUsage = {
     entry: ImportEntry; category: Category; offset: number; type: boolean
-    target?: ScriptTarget; reason?: string; register?: string; reuse?: boolean
-  }>()
+    target?: ScriptTarget; reason?: string; register?: RegisterAction; reuse?: boolean
+  }
+  const pending = new Map<string, PendingUsage>()
+  const unverifiedEffects = new Map<string, string>()
   const add = (
     entry: ImportEntry, category: Category, offset: number, type: boolean,
-    target?: ScriptTarget, reason?: string, register?: string, reuse?: boolean,
+    target?: ScriptTarget, reason?: string, register?: RegisterAction, reuse?: boolean,
   ) => {
     if (project.modes[category] === 'off' || project.sameFile(entry.filePath, file)) return
     const unverified = reason === UNRESOLVED_METADATA
-    const pkg = !type && resolverStylePackage(entry)
-    if (!reason && pkg && !project.options.externalStyles?.includes(pkg)) {
-      reason = `Explicit imports from '${pkg}' bypass resolver-injected styles. Confirm global theme CSS or a style plugin in every entry point, then pass --external-styles ${pkg} (or externalStyles: ['${pkg}']).`
+    const styleSource = !type && !entry.filePath
+      ? (resolverStylePackage(entry) ?? (category !== 'imports' && !STYLE_FREE_PACKAGES.has(packageRoot(entry.from)) ? entry.from : undefined))
+      : undefined
+    const styleCovered = !!styleSource && (
+      project.options.externalStyles?.some(value => styleSource === value || styleSource.startsWith(value + '/'))
+      || project.detectedStylePackages().has(styleSource)
+    )
+    if (styleSource && !styleCovered) {
+      const warning = `Explicit imports from '${styleSource}' can bypass resolver-injected styles or other side effects. Verify the resolver effects, then confirm with --external-styles ${styleSource}.`
+      unverifiedEffects.set(entry.local, warning)
+      reason ??= warning
     }
-    const key = JSON.stringify([category, entry.local, unverified, category === 'components' && !!reason && !register])
+    const key = JSON.stringify([category, entry.local, unverified, (category === 'components' || category === 'directives') && !!reason && !register])
     const current = pending.get(key)
     if (!current || (current.type && !type)) {
       pending.set(key, {
@@ -327,12 +488,18 @@ export function analyzeFile(file: string, source: string, project: Project, regi
   }
 
   const template = descriptor?.template
-  if (descriptor && template && !template.src && (!template.lang || template.lang === 'html')) {
-    const { metadata, unresolvedMetadata } = scriptMetadata(descriptor, project, normal, setup)
+  if (descriptor && template && !unsupported(template, 'template', ['html'])) {
+    const { metadata, metadataError } = scriptMetadata(descriptor, project, normal, setup)
+    const unresolvedMetadata = metadataError !== undefined || analysis.diagnostics.some(item => item.code === 'unsupported-block')
+    if (metadataError !== undefined) diagnose('unresolved-script-metadata', 'warning', UNRESOLVED_METADATA,
+      template.loc.start.offset, metadataError)
     const compiled = compileTemplate({
       filename: file, id: 'explicit-imports', source: template.content,
-      compilerOptions: { prefixIdentifiers: true, bindingMetadata: metadata },
+      compilerOptions: { prefixIdentifiers: true, bindingMetadata: metadata, isCustomElement },
     })
+    for (const error of compiled.errors) syntax('template-compile-error', error, template.loc.start.offset)
+    if (!compiled.ast && !compiled.errors.length) diagnose('template-compile-error', 'error',
+      'Vue did not return a template AST.', template.loc.start.offset)
     if (compiled.ast && !compiled.errors.length) {
       const components = new Set(compiled.ast.components)
       const directives = new Set(compiled.ast.directives)
@@ -341,6 +508,25 @@ export function analyzeFile(file: string, source: string, project: Project, regi
       const options = !descriptor.scriptSetup && normal ? optionsObject(normal.target.program) : undefined
       const registeredComponents = optionRegistry(options, 'components')
       const registeredDirectives = optionRegistry(options, 'directives')
+      const selfNames = new Set<string>([pascalCase(basename(file, '.vue'))])
+      const addDeclaredComponentName = (obj: ObjectExpression | undefined) => {
+        const prop = obj?.properties.find(item => item.type === 'Property' && !item.computed && staticName(item.key) === 'name')
+        if (prop?.type === 'Property' && prop.value.type === 'Literal' && typeof prop.value.value === 'string' && prop.value.value.trim()) {
+          selfNames.add(pascalCase(prop.value.value.trim()))
+        }
+      }
+      addDeclaredComponentName(options)
+      if (setup) {
+        for (const stmt of setup.target.program.body) {
+          if (stmt.type === 'ExpressionStatement' && stmt.expression.type === 'CallExpression'
+            && stmt.expression.callee.type === 'Identifier' && stmt.expression.callee.name === 'defineOptions'
+            && stmt.expression.arguments[0]?.type === 'ObjectExpression') {
+            addDeclaredComponentName(stmt.expression.arguments[0])
+          }
+        }
+      }
+      const reportUnknown = project.options.reportUnknownComponents !== false
+      const globals = reportUnknown ? project.globalRegistrations(file) : undefined
       const unavailable = selfClosingSetup ? 'Expand the self-closing <script setup /> before adding imports.'
         : unresolvedMetadata ? UNRESOLVED_METADATA
         : hasScript && !setup ? 'This template requires a manual Options API binding.' : undefined
@@ -348,6 +534,8 @@ export function analyzeFile(file: string, source: string, project: Project, regi
         : unresolvedMetadata ? UNRESOLVED_METADATA
         : 'Could not safely edit the Options API components registry.'
       const templateOffset = template.loc.start.offset
+      const unknownComponents = new Set<string>()
+      const unknownDirectives = new Set<string>()
       const visit = (value: unknown): void => {
         if (Array.isArray(value)) {
           for (const child of value) visit(child)
@@ -374,26 +562,78 @@ export function analyzeFile(file: string, source: string, project: Project, regi
           }
         }
         if (node.type === 1 && node.tag && (components.has(node.tag) || components.has(`${node.tag}__self`))) {
-          const entry = registry.components.get(node.tag) ?? registry.components.get(pascalCase(node.tag))
+          const componentName = pascalCase(node.tag)
+          const entry = registry.components.get(node.tag) ?? registry.components.get(componentName)
+          if (!entry && project.modes.components !== 'off' && reportUnknown
+            && components.has(node.tag) && !components.has(`${node.tag}__self`) && !unresolvedMetadata
+            && !selfNames.has(componentName)
+            && !(setup && bindings.has(componentName))
+            && !registeredComponents.names.has(kebabCase(componentName))
+            && !globals?.components.has(componentName)
+            && !project.options.ignoreComponents?.some(name => pascalCase(name) === componentName)
+            && !unknownComponents.has(componentName)) {
+            unknownComponents.add(componentName)
+            const lines = source.slice(0, offset + 1).split(/\r\n|\r|\n/)
+            analysis.findings.push({
+              file, line: lines.length, column: lines.at(-1)!.length + 1, category: 'components', kind: 'component',
+              name: node.tag, fixable: false,
+              suggestion: 'Verify the component source and import it explicitly, or confirm its global registration.',
+              reason: 'Vue could not resolve the template component and it is missing from the registry.',
+            })
+          }
           if (entry && !(setup && bindings.has(entry.local)) && !registeredComponents.names.has(entry.kebabName)) {
-            const reuse = !!normal?.target.program.body.some(statement =>
-              statement.type === 'ImportDeclaration' && statement.importKind !== 'type'
-              && statement.specifiers.some(spec => spec.local.name === entry.local
-                && (spec.type !== 'ImportSpecifier' || spec.importKind !== 'type')))
+            const reuse = reuseImport(entry, normal)
             const canRegister = normal && options && registeredComponents.writable
             if (canRegister) {
-              normal.target.registration ??= { options, components: registeredComponents.object, names: [] }
+              normal.target.registration ??= {
+                options,
+                components: registeredComponents.object, componentNames: [],
+                directives: registeredDirectives.object, directiveEntries: [],
+              }
+              normal.target.registration.components ??= registeredComponents.object
             }
             add(entry, 'components', offset + 1, false, setup?.target ?? (canRegister ? normal.target : undefined),
               unresolvedMetadata || (hasScript && !setup && !canRegister) ? unavailableComponent : undefined,
-              canRegister ? entry.local : undefined, reuse)
+              canRegister ? { kind: 'components', entry: entry.local, label: entry.local } : undefined, reuse)
           }
         }
         if (node.type === 7 && node.name && directives.has(node.name)) {
           const name = kebabCase(pascalCase(node.name))
+          const local = `v${pascalCase(name)}`
           const entry = registry.directives.get(name)
+          if (!entry && project.modes.directives !== 'off' && reportUnknown && !unresolvedMetadata
+            && !(setup && bindings.has(local))
+            && !registeredDirectives.names.has(name)
+            && !globals?.directives.has(name)
+            && !project.options.ignoreDirectives?.some(ignore => kebabCase(ignore.replace(/^v(?=[A-Z])/, '').replace(/^v-/, '')) === name)
+            && !unknownDirectives.has(name)) {
+            unknownDirectives.add(name)
+            const lines = source.slice(0, offset).split(/\r\n|\r|\n/)
+            analysis.findings.push({
+              file, line: lines.length, column: lines.at(-1)!.length + 1, category: 'directives', kind: 'directive',
+              name: `v-${name}`, fixable: false,
+              suggestion: 'Verify the directive source and import it explicitly, or confirm its global registration.',
+              reason: 'Vue could not resolve the template directive and it is missing from the registry.',
+            })
+          }
           if (entry && !(setup && bindings.has(entry.local)) && !registeredDirectives.names.has(name)) {
-            add(entry, 'directives', offset, false, setup?.target, unavailable)
+            const reuse = reuseImport(entry, normal)
+            const canRegister = normal && options && registeredDirectives.writable
+            if (canRegister) {
+              normal.target.registration ??= {
+                options,
+                components: registeredComponents.object, componentNames: [],
+                directives: registeredDirectives.object, directiveEntries: [],
+              }
+              normal.target.registration.directives ??= registeredDirectives.object
+            }
+            const camelName = name.replace(/-(\w)/g, (_, letter: string) => letter.toUpperCase())
+            const unavailableDirective = selfClosingSetup ? unavailable
+              : unresolvedMetadata ? UNRESOLVED_METADATA
+              : 'Could not safely edit the Options API directives registry.'
+            add(entry, 'directives', offset, false, setup?.target ?? (canRegister ? normal.target : undefined),
+              unresolvedMetadata || (hasScript && !setup && !canRegister) ? unavailableDirective : undefined,
+              canRegister ? { kind: 'directives', entry: `${camelName}: ${entry.local}`, label: camelName } : undefined, reuse)
           }
         }
         for (const [key, child] of Object.entries(value)) {
@@ -405,36 +645,145 @@ export function analyzeFile(file: string, source: string, project: Project, regi
   }
 
   const claimed = new Map<string, ImportRequest>()
-  const sharedRuntime = new Set([...pending.values()].filter(usage => !usage.type && !usage.reason)
+  const sharedRuntime = new Set([...pending.values()].filter(usage =>
+    !usage.type && !usage.reason && !unverifiedEffects.has(usage.entry.local))
     .map(({ entry }) => JSON.stringify([entry.local, entry.filePath ?? entry.from, entry.exportName])))
-  for (const { entry, category, offset, type, target, reason, register, reuse } of pending.values()) {
-    const request = {
-      from: entry.filePath ? project.aliasFor(entry.filePath, entry.filePath.endsWith('.vue'), file)! : entry.from,
-      local: entry.local, exportName: entry.exportName,
-      type: type && !sharedRuntime.has(JSON.stringify([entry.local, entry.filePath ?? entry.from, entry.exportName])),
+  const requestFor = (entry: ImportEntry, type: boolean): ImportRequest => ({
+    from: entry.filePath ? project.aliasFor(entry.filePath, entry.filePath.endsWith('.vue'), file)! : entry.from,
+    local: entry.local, exportName: entry.exportName,
+    type: type && !sharedRuntime.has(JSON.stringify([entry.local, entry.filePath ?? entry.from, entry.exportName])),
+  })
+
+  type UsageEvaluation = {
+    request: ImportRequest
+    binding?: ImportBinding
+    /** The name is owned by a same-source type-only import that can be promoted for a runtime use. */
+    typeImport?: ImportBinding
+    /** Manual reason that is independent of whether an import can be inserted or promoted. */
+    blocked?: string
+    ambiguous?: string
+  }
+  const evaluateUsage = ({ entry, type, reason }: PendingUsage): UsageEvaluation => {
+    const request = requestFor(entry, type)
+    const binding = scriptImports.get(request.local)
+    const crossRepository = !!entry.filePath && project.crossRepositoryImport(file, entry.filePath)
+    const ambiguous = entry.filePath && /\.(?:[cm]?ts|tsx)$/.test(request.from)
+      ? 'The source path cannot be shortened safely. Verify that the project accepts this explicit TypeScript extension.'
+      : undefined
+    const typeImport = !request.type && binding?.typeOnly && binding.imported === request.exportName
+      && sameSource(binding.source, entry) ? binding : undefined
+    const blocked = (!request.type && entry.type ? 'The registry exposes this name only as a type.' : undefined)
+      ?? reason
+      ?? (request.type ? undefined : unverifiedEffects.get(request.local))
+      ?? ambiguous
+      ?? (crossRepository
+        ? `The target module '${entry.filePath ? relative(project.root, entry.filePath) : entry.from}' belongs to a different Git repository. Keep this import inside the repository that owns the target instead of writing a host-only path.`
+        : undefined)
+    return { request, binding, typeImport, blocked, ambiguous }
+  }
+
+  // Only usages that can actually be fixed may promote their specifier; blocked ones keep the inline type.
+  const upgradeNeeds = new Map<ImportDeclaration, Set<ImportBindingSpecifier>>()
+  for (const usage of pending.values()) {
+    const { typeImport, blocked } = evaluateUsage(usage)
+    if (!typeImport || blocked) continue
+    const needed = upgradeNeeds.get(typeImport.declaration) ?? new Set<ImportBindingSpecifier>()
+    needed.add(typeImport.specifier)
+    upgradeNeeds.set(typeImport.declaration, needed)
+  }
+  const plannedUpgrades = new Map<ImportBinding, ImportUpgrade>()
+  for (const [declaration, needed] of upgradeNeeds) {
+    const script = importSpecifiers.get([...needed][0])?.script
+    const edit = script ? upgradeEdit(script.target.start, source, declaration, needed) : undefined
+    if (!edit) continue
+    for (const specifier of needed) {
+      const binding = importSpecifiers.get(specifier)
+      if (binding) plannedUpgrades.set(binding, edit)
     }
+  }
+  const describeConflict = (local: string, entry: ImportEntry): { reason: string; conflict: ImportConflict } => {
+    const binding = scriptImports.get(local)
+    if (binding?.typeOnly) {
+      const alias = `${local}Type`
+      const sameModule = sameSource(binding.source, entry)
+      const sameExport = binding.imported === entry.exportName
+      const conflict: ImportConflict = { kind: 'type-import', local, from: binding.source, sameModule, alias }
+      if (sameModule && sameExport) return {
+        reason: `The existing type-only import '${local}' from '${binding.source}' cannot be promoted in place. Split it into a runtime import and a separate 'import type' statement.`,
+        conflict,
+      }
+      if (sameModule) return {
+        reason: `The existing type import '${local}' from '${binding.source}' brings in '${binding.imported}', not '${entry.exportName}'. Add the runtime import separately and rename the type if needed, e.g. ${local} as ${alias}.`,
+        conflict,
+      }
+      return {
+        reason: `An existing type import '${local}' from '${binding.source}' owns this name. Keep the component name for the template and rename the type, e.g. import type { ${local} as ${alias} } from '${binding.source}'.`,
+        conflict,
+      }
+    }
+    if (binding) return {
+      reason: `An existing import '${local}' from '${binding.source}' binds this name. Resolve the name clash before adding the runtime import.`,
+      conflict: { kind: 'value-binding', local, from: binding.source },
+    }
+    if (declaredTypes.has(local)) {
+      const alias = `${local}Type`
+      return {
+        reason: `A local type declaration '${local}' owns this name. Keep the component name for the template and rename the type, e.g. ${alias}.`,
+        conflict: { kind: 'type-declaration', local, alias },
+      }
+    }
+    return {
+      reason: 'An existing top-level binding uses this import name.',
+      conflict: { kind: 'value-binding', local },
+    }
+  }
+
+  const upgraded = new Set<ImportBinding>()
+  for (const usage of pending.values()) {
+    const { entry, category, offset, type, target, register, reuse } = usage
+    const { request, binding, typeImport, blocked, ambiguous } = evaluateUsage(usage)
     const previous = claimed.get(request.local)
+    const canUpgrade = !!typeImport && !blocked && plannedUpgrades.has(typeImport)
     const collision = previous && (previous.from !== request.from || previous.exportName !== request.exportName || previous.type !== request.type)
-    const existing = !reuse && scripts.some(script => script.scope.isDeclared(request.local, { mode: 'all' }))
-    const manual = reason ?? (existing ? 'An existing top-level binding uses this import name.' : undefined) ?? (collision ? 'Another finding requires a different import with the same local name.' : undefined)
+    const declared = !reuse && scripts.some(script => script.scope.isDeclared(request.local, { mode: 'all' }))
+    // A same-source type import that stays type-only because of another blocker is not a name conflict.
+    const conflict = declared && !canUpgrade && !(typeImport && blocked)
+      ? describeConflict(request.local, entry) : undefined
+    if (ambiguous) diagnose('ambiguous-source', 'warning', ambiguous, offset, request.from)
+    const manual = blocked
+      ?? conflict?.reason
+      ?? (collision ? 'Another finding requires a different import with the same local name.' : undefined)
     if (!manual) {
       if (!previous && !reuse) {
         claimed.set(request.local, request)
-        if (target) target.requests.push(request)
+        if (canUpgrade && typeImport) upgraded.add(typeImport)
+        else if (target) target.requests.push(request)
         else {
           analysis.createSetup ??= { lang: project.isTypeScript ? 'ts' : 'js', requests: [] }
           analysis.createSetup.requests.push(request)
         }
       }
-      if (register) target?.registration?.names.push(register)
+      if (register) {
+        if (register.kind === 'components') target?.registration?.componentNames.push(register.entry)
+        else target?.registration?.directiveEntries.push(register.entry)
+      }
     }
     const lines = source.slice(0, offset).split(/\r\n|\n|\r/)
     analysis.findings.push({
       file, line: lines.length, column: lines.at(-1)!.length + 1, category,
       kind: category === 'imports' ? type ? 'type' : 'import' : category === 'components' ? 'component' : 'directive',
       name: category === 'directives' ? (entry as ImportEntry & { name: string }).name : entry.local,
-      suggestion: reuse && register ? `Register ${register} in components` : formatImport(request), fixable: !manual, ...(manual ? { reason: manual } : {}),
+      suggestion: reuse && register ? `Register ${register.label} in ${register.kind}` : formatImport(request),
+      fixable: !manual, ...(manual ? { reason: manual } : {}), ...(conflict ? { conflict: conflict.conflict } : {}),
     })
   }
+  const appliedUpgrades = new Set<ImportDeclaration>()
+  for (const binding of upgraded) {
+    if (appliedUpgrades.has(binding.declaration)) continue
+    appliedUpgrades.add(binding.declaration)
+    const edit = plannedUpgrades.get(binding)
+    if (edit) (binding.script.target.upgrades ??= []).push(edit)
+  }
+  analysis.status = scanStatus(analysis.diagnostics)
   return analysis
 }
