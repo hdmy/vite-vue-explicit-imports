@@ -216,7 +216,12 @@ const entryScript = /\.(?:[cm]?[jt]s|[jt]sx)$/
 const entryScanIgnore = ['**/node_modules/**', '**/dist/**', '**/.git/**', '**/.nuxt/**', '**/.output/**']
 const isTestEntry = picomatch(['**/*.{test,spec}.*', '**/{test,tests,__tests__}/**'], { dot: true })
 
-function createAppEntries(root: string, known: Set<string>, srcDirs: readonly string[] = ['src']): string[] {
+export function createAppEntries(
+  root: string,
+  known: Set<string>,
+  srcDirs: readonly string[] = ['src'],
+  overrides?: ReadonlyMap<string, string>,
+): string[] {
   const candidates = [...new Set(srcDirs.flatMap(dir => globSync('**/*.{ts,tsx,js,jsx,mts,cts,mjs,cjs}', {
     cwd: resolve(root, dir), absolute: true, ignore: entryScanIgnore,
   })))]
@@ -224,15 +229,36 @@ function createAppEntries(root: string, known: Set<string>, srcDirs: readonly st
     .filter(file => {
       if (known.has(file) || isTestEntry(relative(root, file))) return false
       let source: string
-      try { source = readFileSync(file, 'utf8') } catch { return false }
-      if (!/create(?:SSR)?App\s*\(/.test(source)) return false
+      try { source = overrides?.get(file) ?? readFileSync(file, 'utf8') } catch { return false }
+      if (!source.includes('createApp') && !source.includes('createSSRApp')) return false
       const parsed = parseSync(file, source)
       if (parsed.errors.length) return false
+      const createNames = new Set<string>()
+      const vueNamespaces = new Set<string>()
+      for (const stmt of parsed.program.body) {
+        if (stmt.type === 'ImportDeclaration' && stmt.source.value === 'vue' && stmt.importKind !== 'type') {
+          for (const spec of stmt.specifiers) {
+            if (spec.type === 'ImportSpecifier' && spec.importKind !== 'type') {
+              const imported = spec.imported.type === 'Identifier' ? spec.imported.name : spec.imported.value
+              if (imported === 'createApp' || imported === 'createSSRApp') createNames.add(spec.local.name)
+            } else if (spec.type === 'ImportNamespaceSpecifier') {
+              vueNamespaces.add(spec.local.name)
+            }
+          }
+        }
+      }
+      if (!createNames.size && !vueNamespaces.size) return false
       let found = false
       walk(parsed.program, {
         enter(node) {
-          if (node.type === 'CallExpression' && node.callee.type === 'Identifier'
-            && /^(?:createApp|createSSRApp)$/.test(node.callee.name)) {
+          if (found || node.type !== 'CallExpression') return
+          if (node.callee.type === 'Identifier' && createNames.has(node.callee.name)) {
+            found = true
+            this.skip()
+          } else if (node.callee.type === 'MemberExpression' && !node.callee.computed
+            && node.callee.object.type === 'Identifier' && vueNamespaces.has(node.callee.object.name)
+            && node.callee.property.type === 'Identifier'
+            && (node.callee.property.name === 'createApp' || node.callee.property.name === 'createSSRApp')) {
             found = true
             this.skip()
           }
@@ -251,11 +277,26 @@ function entryRegistrations(file: string): Pick<ApplicationEntryReport, 'uses' |
   const parsed = parseSync(file, source)
   if (parsed.errors.length) return empty
   const apps = new Set<string>()
+  const isAppChain = (expr: unknown): boolean => {
+    if (!expr || typeof expr !== 'object' || !('type' in expr)) return false
+    const node = expr as { type: string; name?: string; callee?: unknown; object?: unknown; property?: unknown }
+    if (node.type === 'Identifier' && node.name && apps.has(node.name)) return true
+    if (node.type === 'CallExpression' && node.callee && typeof node.callee === 'object') {
+      const callee = node.callee as { type: string; name?: string; object?: unknown; property?: unknown }
+      if (callee.type === 'Identifier' && callee.name && /^(?:createApp|createSSRApp)$/.test(callee.name)) return true
+      if (callee.type === 'MemberExpression') {
+        const prop = callee.property as { type: string; name?: string; value?: unknown } | undefined
+        const method = prop?.type === 'Identifier' ? prop.name : prop?.type === 'Literal' && typeof prop.value === 'string' ? prop.value : undefined
+        if (method && ['use', 'component', 'directive', 'provide', 'mixin'].includes(method)) return isAppChain(callee.object)
+      }
+    }
+    return false
+  }
   walk(parsed.program, {
     enter(node) {
-      if (node.type === 'VariableDeclarator' && node.id.type === 'Identifier' && node.init?.type === 'CallExpression'
-        && node.init.callee.type === 'Identifier'
-        && /^(?:createApp|createSSRApp)$/.test(node.init.callee.name)) apps.add(node.id.name)
+      if (node.type === 'VariableDeclarator' && node.id.type === 'Identifier' && node.init && isAppChain(node.init)) {
+        apps.add(node.id.name)
+      }
     },
   })
   const groups = { uses: new Set<string>(), components: new Set<string>(), directives: new Set<string>() }
@@ -271,10 +312,7 @@ function entryRegistrations(file: string): Pick<ApplicationEntryReport, 'uses' |
       const method = property.type === 'Identifier' ? property.name
         : property.type === 'Literal' && typeof property.value === 'string' ? property.value : undefined
       if (!method || !['use', 'component', 'directive'].includes(method)) return
-      const object = node.callee.object
-      const chained = object.type === 'CallExpression' && object.callee.type === 'Identifier'
-        && /^(?:createApp|createSSRApp)$/.test(object.callee.name)
-      if (!chained && !(object.type === 'Identifier' && apps.has(object.name))) return
+      if (!isAppChain(node.callee.object)) return
       const argument = node.arguments[0]
       const name = argument?.type === 'Identifier' ? argument.name
         : argument?.type === 'MemberExpression'

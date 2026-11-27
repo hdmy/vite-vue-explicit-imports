@@ -2,7 +2,7 @@ import { propertyName, sourceOf, stringValue } from './config-ast'
 import { readFileSync, statSync } from 'node:fs'
 import { parse } from '@vue/compiler-sfc'
 import { parseSync } from 'oxc-parser'
-import type { Node } from 'oxc-parser'
+import type { Node, ObjectExpression, Program } from 'oxc-parser'
 import { walk } from 'oxc-walker'
 import { basename, dirname, relative, resolve } from 'pathe'
 import { findNestedGitRepos } from './boundary'
@@ -25,7 +25,7 @@ export interface AuditOptions extends ExplicitImportsOptions {
   testRegistry?: TestRegistryOption
 }
 
-export type AuditKind = 'global-mock' | 'global-component' | 'git-submodule' | 'vitest-auto-import' | 'vitest-virtual-module'
+export type AuditKind = 'global-mock' | 'global-component' | 'global-directive' | 'git-submodule' | 'vitest-auto-import' | 'vitest-virtual-module'
 
 export interface AuditFinding {
   kind: AuditKind
@@ -34,6 +34,10 @@ export interface AuditFinding {
   column: number
   name: string
   message: string
+  /** Original global/VTU binding expression observed at this location (e.g. `vi.stubGlobal('useRoute')`, `global.components.ElButton`). */
+  binding?: string
+  /** Distinguishes confirmed test-registry bindings from app-registry candidate risks. */
+  evidenceSource?: 'confirmed-test-registry' | 'app-registry-candidate'
 }
 
 export interface ConfigReference {
@@ -105,8 +109,10 @@ export interface PreflightDirective {
   name: string
   occurrences: number
   files: number
-  /** High-frequency directives should prefer one application-level registration. */
-  recommendGlobal: boolean
+  /** Default migration keeps per-file local explicit imports unless already registered globally at runtime. */
+  defaultStrategy: 'local-explicit' | 'already-global'
+  /** True only when runtime `app.directive(...)` registrations cover all discovered entries (never inferred from GlobalDirectives types). */
+  registeredGlobally: boolean
   module?: string
 }
 
@@ -121,7 +127,7 @@ export interface PreflightReport {
   tests: PreflightTests
   nestedRepos: PreflightRepo[]
   manualDecisions: PreflightDecision[]
-  /** High-frequency global directives that need an application-level strategy. */
+  /** Directives found in templates with their runtime registration status and default strategy. */
   directives: PreflightDirective[]
   /** Application entries and the style/registration coverage they differ on. */
   entries: PreflightEntries
@@ -237,31 +243,39 @@ function directiveUsage(project: Project, registry: Registry): DirectiveUsageRep
 const highFrequency = (report: DirectiveUsageReport) => report.files.length >= HIGH_FREQUENCY_FILES
   || report.occurrences >= HIGH_FREQUENCY_OCCURRENCES
 
-function directiveDecisions(reports: DirectiveUsageReport[]): PreflightDecision[] {
-  return reports.filter(highFrequency).map(report => ({
+function directiveDecisions(reports: DirectiveUsageReport[], globallyRegistered: ReadonlySet<string>): PreflightDecision[] {
+  return reports.filter(report => !globallyRegistered.has(report.name) && highFrequency(report)).map(report => ({
     code: 'directive-strategy',
-    message: `v-${report.name} is used ${report.occurrences} time(s) in ${report.files.length} file(s).`,
-    action: 'Prefer one application-level registration (for example an app.use(...) call) in every entry over per-file imports, then confirm the directive side effects.',
+    message: `v-${report.name} is used ${report.occurrences} time(s) in ${report.files.length} file(s) without runtime app.directive coverage.`,
+    action: `Default migration uses local explicit imports to preserve original scope. Confirm directive side effects, or explicitly opt into application-level registration via --global-directives ${report.name} after verifying entries, styles, types, and test setup.`,
   }))
 }
 
-function preflightDirectives(reports: DirectiveUsageReport[], registry: Registry): PreflightDirective[] {
-  return reports.filter(highFrequency).map(report => {
+function preflightDirectives(reports: DirectiveUsageReport[], registry: Registry, globallyRegistered: ReadonlySet<string>): PreflightDirective[] {
+  return reports.map(report => {
     const entry = registry.directives.get(report.name)
-    return { name: `v-${report.name}`, occurrences: report.occurrences, files: report.files.length,
-      recommendGlobal: true, ...(entry?.from ? { module: entry.from } : {}) }
+    const registeredGlobally = globallyRegistered.has(report.name)
+    return {
+      name: `v-${report.name}`,
+      occurrences: report.occurrences,
+      files: report.files.length,
+      defaultStrategy: registeredGlobally ? 'already-global' : 'local-explicit',
+      registeredGlobally,
+      ...(entry?.from ? { module: entry.from } : {}),
+    }
   })
 }
 
 function preflightReport(project: Project, registry: Registry, graph: ConfigDependencyGraph | undefined,
   directives: DirectiveUsageReport[], risks: ResolverRisk[], entries: EntryInspection,
+  globallyRegisteredDirectives: ReadonlySet<string>,
 ): PreflightReport {
   const discovered = project.discoveredTestFiles()
   const included = project.options.includeTests ? project.testFiles() : []
   const includedSet = new Set(included)
   const skippedFiles = discovered.filter(file => !includedSet.has(file))
   const manualDecisions = graph ? graphDecisions(graph) : []
-  manualDecisions.push(...resolverDecisions(risks), ...directiveDecisions(directives))
+  manualDecisions.push(...resolverDecisions(risks), ...directiveDecisions(directives, globallyRegisteredDirectives))
   return {
     tests: { discovered: discovered.length, included: included.length, skipped: skippedFiles.length,
       skippedFiles: skippedFiles.map(file => relative(project.root, file)) },
@@ -269,7 +283,7 @@ function preflightReport(project: Project, registry: Registry, graph: ConfigDepe
       root: repo.root, file: repo.file, line: repo.line, path: relative(project.root, repo.root),
     })),
     manualDecisions,
-    directives: preflightDirectives(directives, registry),
+    directives: preflightDirectives(directives, registry, globallyRegisteredDirectives),
     entries: { discovered: entries.entries, styles: entries.styles, gaps: entries.gaps },
   }
 }
@@ -284,6 +298,7 @@ interface TaskInput {
   testRegistry: Registry
   importsByFile: Map<string, { local: string; imported: string; from: string; type: boolean }[]>
   directives: DirectiveUsageReport[]
+  globallyRegisteredDirectives: ReadonlySet<string>
   resolverRisks: ResolverRisk[]
   entries: EntryInspection
   configReferences: ConfigReference[]
@@ -292,60 +307,153 @@ interface TaskInput {
   tests: PreflightTests
   /** Absolute paths of discovered tests outside this audit scope. */
   skippedTestFiles: string[]
+  /** Absolute paths of Vitest setup files (affect every test file). */
+  setupFiles: ReadonlySet<string>
+  /** All scanned test files (`*.spec.*`/`*.test.*`). */
+  allTestFiles: readonly string[]
+  /** Map from shared test helper file path to the test files that import it. */
+  helperImporters: ReadonlyMap<string, ReadonlySet<string>>
 }
 
 /** Group raw findings and preflight evidence into deterministic agent tasks. */
 function buildTasks(input: TaskInput): AgentTask[] {
   const tasks: AgentTask[] = []
-  const resolveForFile = (symbol: string, file: string, prefer: 'import' | 'component' = 'import') => {
+  const normalizeDirective = (raw: string) => raw.replace(/^v(?=[A-Z])/, '').replace(/^v-/, '')
+    .replace(/\B([A-Z])/g, '-$1').toLowerCase()
+  const resolveForFile = (symbol: string, file: string, prefer: 'import' | 'component' | 'directive' = 'import') => {
     const modules = new Set<string>()
+    const importedBindings: string[] = []
+    if (prefer === 'directive') {
+      const norm = normalizeDirective(symbol)
+      const localVar = `v${toPascal(norm)}`
+      for (const item of input.importsByFile.get(file) ?? []) {
+        if (!item.type && item.local === localVar) {
+          modules.add(item.from)
+          importedBindings.push(item.imported === item.local
+            ? `import { ${item.imported} } from '${item.from}'`
+            : item.imported === 'default'
+              ? `import ${item.local} from '${item.from}'`
+              : `import { ${item.imported} as ${item.local} } from '${item.from}'`)
+        }
+      }
+      const directiveEntry = input.testRegistry.directives.get(norm) ?? input.registry.directives.get(norm)
+      if (directiveEntry?.from) modules.add(directiveEntry.from)
+      if (modules.size === 1) {
+        return {
+          module: [...modules][0],
+          sourceResolution: 'resolved' as const,
+          exportName: directiveEntry?.exportName,
+          importedBinding: importedBindings[0],
+        }
+      }
+      if (modules.size > 1) return { sourceResolution: 'unresolved' as const, candidates: [...modules].sort() }
+      return { sourceResolution: 'unresolved' as const }
+    }
     // Only match the actual local binding in this file; aliased imports like
     // `import { useRoute as customRoute }` do not bind `useRoute`.
     for (const item of input.importsByFile.get(file) ?? []) {
-      if (!item.type && item.local === symbol) modules.add(item.from)
+      if (!item.type && item.local === symbol) {
+        modules.add(item.from)
+        importedBindings.push(item.imported === item.local
+          ? `import { ${item.imported} } from '${item.from}'`
+          : item.imported === 'default'
+            ? `import ${item.local} from '${item.from}'`
+            : `import { ${item.imported} as ${item.local} } from '${item.from}'`)
+      }
     }
+    const pascal = toPascal(symbol)
+    const componentEntry = input.testRegistry.components.get(symbol)
+      ?? input.testRegistry.components.get(pascal)
+      ?? input.registry.components.get(symbol)
+      ?? input.registry.components.get(pascal)
     const entry = prefer === 'component'
-      ? input.testRegistry.components.get(symbol) ?? input.testRegistry.imports.get(symbol)
+      ? componentEntry ?? input.testRegistry.imports.get(symbol)
       : input.testRegistry.imports.get(symbol) ?? input.testRegistry.components.get(symbol)
     if (entry?.from) modules.add(entry.from)
-    if (modules.size === 1) return { module: [...modules][0], sourceResolution: 'resolved' as const }
+    if (modules.size === 1) {
+      return {
+        module: [...modules][0],
+        sourceResolution: 'resolved' as const,
+        exportName: entry?.exportName,
+        importedBinding: importedBindings[0],
+      }
+    }
     if (modules.size > 1) return { sourceResolution: 'unresolved' as const, candidates: [...modules].sort() }
     return { sourceResolution: 'unresolved' as const }
   }
   const locations = (findings: AuditFinding[]) => findings
-    .map(finding => ({ file: finding.file, line: finding.line, detail: finding.message }))
+    .map(finding => ({ file: finding.file, line: finding.line, detail: finding.binding ? `${finding.binding} — ${finding.message}` : finding.message }))
     .sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line)
 
+  const affectedTestsForFiles = (files: readonly string[]): string[] | undefined => {
+    const impacted = new Set<string>()
+    let hasShared = false
+    for (const file of files) {
+      if (input.setupFiles.has(file)) {
+        hasShared = true
+        for (const testFile of input.allTestFiles) impacted.add(testFile)
+      } else {
+        const importers = input.helperImporters.get(file)
+        if (importers?.size) {
+          hasShared = true
+          for (const testFile of importers) impacted.add(testFile)
+        }
+      }
+    }
+    if (!hasShared) return undefined
+    return [...impacted].sort()
+  }
+
   const addSymbolTasks = (
-    kind: 'global-mock' | 'global-component',
-    taskKind: 'test-global-mock' | 'test-global-component',
-    prefer: 'import' | 'component',
+    kind: 'global-mock' | 'global-component' | 'global-directive',
+    taskKind: 'test-global-mock' | 'test-global-component' | 'test-global-directive',
+    prefer: 'import' | 'component' | 'directive',
     suggestedAction: string,
     messageFor: (symbol: string) => string,
+    reasonFor: (bucket: { symbol: string; module?: string; sourceResolution: 'resolved' | 'unresolved'; candidates: string[] }) => string,
+    currentBindingFor: (bucket: { symbol: string; module?: string; exportName?: string; importedBinding?: string }) => string | undefined,
   ) => {
     const buckets = new Map<string, {
       symbol: string
       module?: string
+      exportName?: string
+      importedBinding?: string
       sourceResolution: 'resolved' | 'unresolved'
+      evidenceSource?: AgentTask['evidenceSource']
       candidates: Set<string>
+      bindings: Set<string>
       findings: AuditFinding[]
     }>()
     for (const finding of input.findings) {
       if (finding.kind !== kind) continue
       const resolution = resolveForFile(finding.name, finding.file, prefer)
-      const key = resolution.sourceResolution === 'resolved'
-        ? `${finding.name}\0resolved\0${resolution.module}`
-        : `${finding.name}\0unresolved`
+      const isCandidateOnly = finding.evidenceSource === 'app-registry-candidate'
+      const effectiveResolution: 'resolved' | 'unresolved' = isCandidateOnly ? 'unresolved' : resolution.sourceResolution
+      const effectiveModule = effectiveResolution === 'resolved' ? resolution.module : undefined
+      const key = effectiveResolution === 'resolved'
+        ? `${finding.name}\0resolved\0${effectiveModule}\0${finding.evidenceSource ?? ''}`
+        : `${finding.name}\0unresolved\0${finding.evidenceSource ?? ''}`
       const bucket = buckets.get(key) ?? {
         symbol: finding.name,
-        module: resolution.sourceResolution === 'resolved' ? resolution.module : undefined,
-        sourceResolution: resolution.sourceResolution,
+        module: effectiveModule,
+        exportName: effectiveResolution === 'resolved' ? resolution.exportName : undefined,
+        importedBinding: effectiveResolution === 'resolved' ? resolution.importedBinding : undefined,
+        sourceResolution: effectiveResolution,
+        ...(finding.evidenceSource ? { evidenceSource: finding.evidenceSource } : {}),
         candidates: new Set<string>(),
+        bindings: new Set<string>(),
         findings: [],
+      }
+      if (effectiveResolution === 'resolved' && resolution.importedBinding && !bucket.importedBinding) {
+        bucket.importedBinding = resolution.importedBinding
+      }
+      if (isCandidateOnly && resolution.module) {
+        bucket.candidates.add(resolution.module)
       }
       if (resolution.sourceResolution === 'unresolved' && resolution.candidates) {
         for (const candidate of resolution.candidates) bucket.candidates.add(candidate)
       }
+      if (finding.binding) bucket.bindings.add(finding.binding)
       bucket.findings.push(finding)
       buckets.set(key, bucket)
     }
@@ -356,18 +464,28 @@ function buildTasks(input: TaskInput): AgentTask[] {
     for (const bucket of sorted) {
       const files = [...new Set(bucket.findings.map(finding => finding.file))].sort()
       const candidates = [...bucket.candidates].sort()
+      const originalBinding = [...bucket.bindings].sort()[0]
+      const currentBinding = currentBindingFor(bucket)
+      const affectedTestFiles = affectedTestsForFiles(files)
       tasks.push({
         kind: taskKind,
         symbol: bucket.symbol,
         ...(bucket.module ? { module: bucket.module } : {}),
         sourceResolution: bucket.sourceResolution,
+        ...(bucket.evidenceSource ? { evidenceSource: bucket.evidenceSource } : {}),
         ...(bucket.sourceResolution === 'unresolved' && candidates.length ? { candidates } : {}),
+        ...(originalBinding ? { originalBinding } : {}),
+        ...(currentBinding ? { currentBinding } : {}),
         autoFixable: false,
         affectedFiles: files,
+        ...(affectedTestFiles?.length ? { affectedTestFiles } : {}),
         locations: locations(bucket.findings),
         suggestedAction,
         verification: ['run-affected-tests'],
         message: messageFor(bucket.symbol),
+        reason: bucket.evidenceSource === 'app-registry-candidate'
+          ? `Candidate risk from application registry (Vitest has no dedicated registry / sets dts: false). Confirm whether tests rely on '${bucket.symbol}'${candidates.length ? ` (candidate: ${candidates.join(', ')})` : ''} before editing.`
+          : reasonFor({ symbol: bucket.symbol, module: bucket.module, sourceResolution: bucket.sourceResolution, candidates }),
       })
     }
   }
@@ -375,20 +493,40 @@ function buildTasks(input: TaskInput): AgentTask[] {
   addSymbolTasks(
     'global-mock', 'test-global-mock', 'import', 'review-module-mock',
     symbol => `Replace global mocks for ${symbol} with explicit module mocks.`,
+    bucket => bucket.sourceResolution === 'unresolved'
+      ? `Explicit ESM imports bypass globalThis/window mocks, and the source module for '${bucket.symbol}' is unresolved${bucket.candidates.length ? ` (candidates: ${bucket.candidates.join(', ')})` : ''}.`
+      : `Explicit ESM imports read '${bucket.symbol}' directly from '${bucket.module}' instead of globalThis/window, so global mocks no longer intercept calls.`,
+    bucket => bucket.importedBinding
+      ?? (bucket.module ? `explicit ESM import '${bucket.symbol}' from '${bucket.module}'` : undefined),
   )
   addSymbolTasks(
     'global-component', 'test-global-component', 'component', 'review-global-stub',
     symbol => `Move the global ${symbol} component override from global.components to global.stubs.`,
+    bucket => bucket.sourceResolution === 'unresolved'
+      ? `Explicitly imported components bypass Vue Test Utils global.components, and the source module for '${bucket.symbol}' could not be proven uniquely.`
+      : `Once '${bucket.symbol}' is imported explicitly from '${bucket.module}', Vue Test Utils global.components no longer intercepts it; use global.stubs instead.`,
+    bucket => bucket.importedBinding
+      ?? (bucket.module ? `explicit component import '${toPascal(bucket.symbol)}' from '${bucket.module}'` : undefined),
   )
-  for (const report of input.directives.filter(highFrequency)) {
+  addSymbolTasks(
+    'global-directive', 'test-global-directive', 'directive', 'review-directive-stub',
+    symbol => `Align Vue Test Utils global.directives override for ${symbol} with the chosen directive scope.`,
+    bucket => `Local explicit directive imports (${`v${toPascal(normalizeDirective(bucket.symbol))}`}) shadow Vue Test Utils global.directives overrides. Either opt into application-level app.directive registration (--global-directives ${normalizeDirective(bucket.symbol)}) or mock the directive module explicitly.`,
+    bucket => bucket.importedBinding
+      ?? (bucket.module ? `local directive import 'v${toPascal(normalizeDirective(bucket.symbol))}' from '${bucket.module}' (unless globally registered)` : undefined),
+  )
+  for (const report of input.directives.filter(item => !input.globallyRegisteredDirectives.has(item.name) && highFrequency(item))) {
     const entry = input.registry.directives.get(report.name)
     tasks.push({
       kind: 'high-frequency-directive', symbol: `v-${report.name}`,
       ...(entry?.from ? { module: entry.from, sourceResolution: 'resolved' as const } : { sourceResolution: 'unresolved' as const }),
+      originalBinding: `template directive v-${report.name} (auto-imported)`,
+      currentBinding: entry?.from ? `default local explicit import v${toPascal(report.name)} from '${entry.from}' (or opt-in app.directive('${report.name}', ...))` : undefined,
       autoFixable: false, affectedFiles: report.files,
       locations: report.locations.map(location => ({ ...location })),
       suggestedAction: 'plan-directive-registration', verification: ['review-entry-registrations', 'run-affected-tests'],
-      message: `v-${report.name} is used ${report.occurrences} time(s) in ${report.files.length} file(s). Prefer one application-level registration in every entry over per-file imports.`,
+      message: `v-${report.name} is used ${report.occurrences} time(s) in ${report.files.length} file(s). Default migration uses local explicit imports; pass --global-directives ${report.name} only if you explicitly choose application-level registration.`,
+      reason: 'Global directive registration is an application architecture decision. Confirm app instances, entries, same-name bindings, registration timing, GlobalDirectives types, style side effects, and test setup before opting in.',
     })
   }
   for (const risk of input.resolverRisks) {
@@ -486,35 +624,366 @@ function isVirtual(source: string): boolean {
     || source === '~pages' || source.startsWith('~pages/')
 }
 
-function testRisks(node: Node, registry: Registry, add: AddFinding): void {
-  let name: string | undefined
-  if (node.type === 'CallExpression' && node.callee.type === 'MemberExpression'
-    && node.callee.object.type === 'Identifier' && node.callee.object.name === 'vi' && member(node.callee) === 'stubGlobal') {
-    name = stringValue(node.arguments[0])
-  }
-  if (node.type === 'AssignmentExpression' && node.operator === '=' && node.left.type === 'MemberExpression'
-    && node.left.object.type === 'Identifier' && node.left.object.name === 'globalThis') {
-    name = member(node.left)
-  }
-  if (name) {
-    const entry = registry.imports.get(name)
-    if ((entry && !entry.type) || registry.components.has(name)) {
-      add('global-mock', name, node.start, 'Replace the global mock with vi.mock(...) for the imported module.')
-    }
-  }
+const GLOBAL_OBJECTS = new Set(['globalThis', 'window', 'global'])
 
-  if (node.type !== 'Property' || node.kind !== 'init' || propertyName(node) !== 'global'
-    || node.value.type !== 'ObjectExpression') return
-  for (const item of node.value.properties) {
-    if (item.type !== 'Property' || propertyName(item) !== 'components' || item.value.type !== 'ObjectExpression') continue
-    for (const component of item.value.properties) {
-      if (component.type !== 'Property') continue
-      const key = propertyName(component)
-      if (key && registry.components.has(key)) {
-        add('global-component', key, component.key.start, 'Move this Vue Test Utils override from global.components to global.stubs.')
+const toPascal = (value: string) => value.replace(/(?:^|-)(\w)/g, (_, ch: string) => ch.toUpperCase())
+
+function unwrapExpression(node: Node | null | undefined): Node | undefined {
+  let current = node ?? undefined
+  while (current && (current.type === 'ParenthesizedExpression' || current.type === 'TSAsExpression'
+    || current.type === 'TSSatisfiesExpression' || current.type === 'TSNonNullExpression')) {
+    current = current.expression
+  }
+  return current
+}
+
+interface TestObjectContext {
+  project: Project
+  file: string
+  localObjects: Map<string, ObjectExpression>
+  importedObjects: Map<string, { file: string; exportName: string }>
+}
+
+function buildTestObjectContext(file: string, program: Program, project: Project): TestObjectContext {
+  const localObjects = new Map<string, ObjectExpression>()
+  const importedObjects = new Map<string, { file: string; exportName: string }>()
+  for (const stmt of program.body) {
+    if (stmt.type === 'ImportDeclaration' && stmt.importKind !== 'type') {
+      const target = project.resolveLocal(stmt.source.value, dirname(file))
+      const resolved = target && project.sourceModule(target)
+      if (!resolved) continue
+      for (const spec of stmt.specifiers) {
+        if (spec.type === 'ImportDefaultSpecifier') {
+          importedObjects.set(spec.local.name, { file: resolved, exportName: 'default' })
+        } else if (spec.type === 'ImportSpecifier' && spec.importKind !== 'type') {
+          const imported = spec.imported.type === 'Identifier' ? spec.imported.name : String(spec.imported.value)
+          importedObjects.set(spec.local.name, { file: resolved, exportName: imported })
+        }
+      }
+    }
+    const decl = stmt.type === 'ExportNamedDeclaration' && !stmt.source ? stmt.declaration : stmt
+    if (decl?.type === 'VariableDeclaration') {
+      for (const item of decl.declarations) {
+        if (item.id.type !== 'Identifier' || !item.init) continue
+        const init = unwrapExpression(item.init)
+        if (init?.type === 'ObjectExpression') localObjects.set(item.id.name, init)
       }
     }
   }
+  return { project, file, localObjects, importedObjects }
+}
+
+function exportedObjectEntries(file: string, exportName: string, project: Project, visited: Set<string>): string[] {
+  if (!isFile(file)) return []
+  let source: string
+  try { source = readFileSync(file, 'utf8') } catch { return [] }
+  const parsed = parseSync(file, source)
+  if (parsed.errors.length) return []
+  const ctx = buildTestObjectContext(file, parsed.program, project)
+  for (const stmt of parsed.program.body) {
+    if (exportName === 'default' && stmt.type === 'ExportDefaultDeclaration') {
+      return collectComponentEntries(stmt.declaration, ctx, stmt.start, visited).map(entry => entry.key)
+    }
+    if (stmt.type === 'ExportNamedDeclaration' && !stmt.source) {
+      if (stmt.declaration?.type === 'VariableDeclaration') {
+        for (const decl of stmt.declaration.declarations) {
+          if (decl.id.type === 'Identifier' && decl.id.name === exportName && decl.init) {
+            return collectComponentEntries(decl.init, ctx, decl.start, visited).map(entry => entry.key)
+          }
+        }
+      }
+      for (const spec of stmt.specifiers) {
+        const exported = spec.exported.type === 'Identifier' ? spec.exported.name : String(spec.exported.value)
+        if (exported === exportName && spec.local.type === 'Identifier') {
+          const local = ctx.localObjects.get(spec.local.name)
+          if (local) return collectComponentEntries(local, ctx, local.start, visited).map(entry => entry.key)
+        }
+      }
+    }
+  }
+  return []
+}
+
+function collectComponentEntries(
+  node: Node | null | undefined,
+  ctx: TestObjectContext,
+  fallbackOffset: number,
+  visited = new Set<string>(),
+): { key: string; offset: number }[] {
+  const unwrapped = unwrapExpression(node)
+  if (!unwrapped) return []
+  if (unwrapped.type === 'ObjectExpression') {
+    const entries: { key: string; offset: number }[] = []
+    for (const prop of unwrapped.properties) {
+      if (prop.type === 'Property') {
+        const key = propertyName(prop)
+        if (key) entries.push({ key, offset: prop.key.start })
+      } else if (prop.type === 'SpreadElement') {
+        entries.push(...collectComponentEntries(prop.argument, ctx, prop.start, visited))
+      }
+    }
+    return entries
+  }
+  if (unwrapped.type === 'Identifier') {
+    const local = ctx.localObjects.get(unwrapped.name)
+    if (local) {
+      return collectComponentEntries(local, ctx, fallbackOffset, visited).map(entry => ({
+        key: entry.key, offset: fallbackOffset,
+      }))
+    }
+    const imported = ctx.importedObjects.get(unwrapped.name)
+    if (imported) {
+      const visitKey = `${imported.file}\0${imported.exportName}`
+      if (visited.has(visitKey)) return []
+      visited.add(visitKey)
+      return exportedObjectEntries(imported.file, imported.exportName, ctx.project, visited).map(key => ({
+        key, offset: fallbackOffset,
+      }))
+    }
+  }
+  return []
+}
+
+function isGlobalComponentsExpr(node: Node | null | undefined): boolean {
+  if (!node || node.type !== 'MemberExpression' || member(node) !== 'components') return false
+  return node.object.type === 'MemberExpression' && member(node.object) === 'global'
+}
+
+function isGlobalDirectivesExpr(node: Node | null | undefined): boolean {
+  if (!node || node.type !== 'MemberExpression' || member(node) !== 'directives') return false
+  return node.object.type === 'MemberExpression' && member(node.object) === 'global'
+}
+
+function hasRegisteredComponent(key: string, testRegistry: Registry, appRegistry: Registry): boolean {
+  if (testRegistry.components.has(key) || appRegistry.components.has(key)) return true
+  const pascal = toPascal(key)
+  return testRegistry.components.has(pascal) || appRegistry.components.has(pascal)
+}
+
+const normalizeDirectiveKey = (key: string) => key
+  .replace(/^v(?=[A-Z])/, '')
+  .replace(/^v-/, '')
+  .replace(/\B([A-Z])/g, '-$1')
+  .toLowerCase()
+
+function registeredDirectiveName(key: string, testRegistry: Registry, appRegistry: Registry): string | undefined {
+  const norm = normalizeDirectiveKey(key)
+  if (testRegistry.directives.has(norm) || appRegistry.directives.has(norm)) return norm
+}
+
+function globalObjName(expr: Node | null | undefined): string | undefined {
+  const unwrapped = unwrapExpression(expr)
+  return unwrapped?.type === 'Identifier' && GLOBAL_OBJECTS.has(unwrapped.name) ? unwrapped.name : undefined
+}
+
+function testRisks(
+  node: Node,
+  testRegistry: Registry,
+  appRegistry: Registry,
+  globallyRegisteredDirectives: ReadonlySet<string>,
+  ctx: TestObjectContext,
+  add: AddFinding,
+): void {
+  const addMockIfMatched = (name: string | undefined, offset: number, binding: string) => {
+    if (!name) return
+    const entry = testRegistry.imports.get(name)
+    if ((entry && !entry.type) || testRegistry.components.has(name)) {
+      add('global-mock', name, offset, 'Replace the global mock with vi.mock(...) for the imported module.', binding)
+    }
+  }
+  const addComponentsFromExpr = (expr: Node | null | undefined, fallbackOffset: number, prefix: string) => {
+    const seen = new Set<string>()
+    for (const { key, offset } of collectComponentEntries(expr, ctx, fallbackOffset)) {
+      const dedupeKey = `${key}\0${offset}`
+      if (seen.has(dedupeKey)) continue
+      seen.add(dedupeKey)
+      if (hasRegisteredComponent(key, testRegistry, appRegistry)) {
+        add('global-component', key, offset, 'Move this Vue Test Utils override from global.components to global.stubs.', `${prefix}.${key}`)
+      }
+    }
+  }
+  const addDirectivesFromExpr = (expr: Node | null | undefined, fallbackOffset: number, prefix: string) => {
+    const seen = new Set<string>()
+    for (const { key, offset } of collectComponentEntries(expr, ctx, fallbackOffset)) {
+      const dedupeKey = `${key}\0${offset}`
+      if (seen.has(dedupeKey)) continue
+      seen.add(dedupeKey)
+      const norm = registeredDirectiveName(key, testRegistry, appRegistry)
+      if (norm && !globallyRegisteredDirectives.has(norm)) {
+        add(
+          'global-directive',
+          `v-${norm}`,
+          offset,
+          `Vue Test Utils ${prefix}.${key} will not intercept a locally imported v${toPascal(norm)} directive. Either opt into global app.directive('${norm}', ...) registration or mock the directive module explicitly.`,
+          `${prefix}.${key}`,
+        )
+      }
+    }
+  }
+
+  // 1. Global mock patterns: vi.stubGlobal, vi.spyOn(globalThis|window|global, ...), Object.assign/defineProperty(globalObj, ...)
+  if (node.type === 'CallExpression' && node.callee.type === 'MemberExpression') {
+    const calleeObj = node.callee.object
+    const calleeMethod = member(node.callee)
+    if (calleeObj.type === 'Identifier' && calleeObj.name === 'vi') {
+      if (calleeMethod === 'stubGlobal') {
+        const name = stringValue(node.arguments[0])
+        if (name) addMockIfMatched(name, node.start, `vi.stubGlobal('${name}')`)
+      } else if (calleeMethod === 'spyOn') {
+        const objName = globalObjName(node.arguments[0])
+        const name = stringValue(node.arguments[1])
+        if (objName && name) addMockIfMatched(name, node.start, `vi.spyOn(${objName}, '${name}')`)
+      }
+    } else if (calleeObj.type === 'Identifier' && calleeObj.name === 'Object' && calleeMethod === 'assign'
+      && node.arguments.length >= 2) {
+      const target = node.arguments[0]
+      const objName = globalObjName(target)
+      if (objName) {
+        for (const arg of node.arguments.slice(1)) {
+          const obj = unwrapExpression(arg)
+          if (obj?.type !== 'ObjectExpression') continue
+          for (const prop of obj.properties) {
+            if (prop.type === 'Property') {
+              const name = propertyName(prop)
+              if (name) addMockIfMatched(name, prop.key.start, `Object.assign(${objName}, { ${name} })`)
+            }
+          }
+        }
+      } else if (isGlobalComponentsExpr(target)) {
+        for (const arg of node.arguments.slice(1)) addComponentsFromExpr(arg, arg.start, 'config.global.components')
+      } else if (isGlobalDirectivesExpr(target)) {
+        for (const arg of node.arguments.slice(1)) addDirectivesFromExpr(arg, arg.start, 'config.global.directives')
+      }
+    } else if (calleeObj.type === 'Identifier' && calleeObj.name === 'Object' && calleeMethod === 'defineProperty'
+      && node.arguments.length >= 2) {
+      const objName = globalObjName(node.arguments[0])
+      const name = stringValue(node.arguments[1])
+      if (objName && name) addMockIfMatched(name, node.start, `Object.defineProperty(${objName}, '${name}')`)
+    }
+  }
+
+  // 2. Global assignments & VTU config.global.components / config.global.directives assignments
+  if (node.type === 'AssignmentExpression' && node.operator === '=' && node.left.type === 'MemberExpression') {
+    const objName = globalObjName(node.left.object)
+    if (objName) {
+      const name = member(node.left)
+      if (name) addMockIfMatched(name, node.start, `${objName}.${name}`)
+    } else if (isGlobalComponentsExpr(node.left)) {
+      addComponentsFromExpr(node.right, node.right.start, 'config.global.components')
+    } else if (isGlobalComponentsExpr(node.left.object)) {
+      const key = member(node.left)
+      if (key && hasRegisteredComponent(key, testRegistry, appRegistry)) {
+        add('global-component', key, node.left.start, 'Move this Vue Test Utils override from global.components to global.stubs.', `config.global.components.${key}`)
+      }
+    } else if (isGlobalDirectivesExpr(node.left)) {
+      addDirectivesFromExpr(node.right, node.right.start, 'config.global.directives')
+    } else if (isGlobalDirectivesExpr(node.left.object)) {
+      const key = member(node.left)
+      const norm = key ? registeredDirectiveName(key, testRegistry, appRegistry) : undefined
+      if (key && norm && !globallyRegisteredDirectives.has(norm)) {
+        add(
+          'global-directive',
+          `v-${norm}`,
+          node.left.start,
+          `Vue Test Utils config.global.directives.${key} will not intercept a locally imported v${toPascal(norm)} directive. Either opt into global app.directive('${norm}', ...) registration or mock the directive module explicitly.`,
+          `config.global.directives.${key}`,
+        )
+      }
+    }
+  }
+
+  // 3. Inline mount/shallowMount options: { global: { components: ..., directives: ... } }
+  if (node.type === 'Property' && node.kind === 'init' && propertyName(node) === 'global'
+    && node.value.type === 'ObjectExpression') {
+    for (const item of node.value.properties) {
+      if (item.type !== 'Property') continue
+      const key = propertyName(item)
+      if (key === 'components') addComponentsFromExpr(item.value, item.value.start, 'global.components')
+      else if (key === 'directives') addDirectivesFromExpr(item.value, item.value.start, 'global.directives')
+    }
+  }
+}
+
+const TEST_HELPER_PATH = /(?:^|\/)(?:__tests__|__mocks__|tests?|test-utils|mocks|stubs|fixtures)(?:\/|$)|(?:^|\/)[^/]*(?:helper|mock|stub|setup|fixture|test-util)[^/]*$/i
+
+function discoverSharedTestHelpers(
+  project: Project,
+  tests: readonly string[],
+  vitestSetupFiles: readonly string[],
+): { helperFiles: Set<string>; setupScopeFiles: Set<string>; helperImporters: Map<string, Set<string>> } {
+  const helperFiles = new Set<string>()
+  const setupScopeFiles = new Set<string>(vitestSetupFiles)
+  const helperImporters = new Map<string, Set<string>>()
+  const testSet = new Set(tests)
+  const localDepsCache = new Map<string, string[]>()
+
+  const localImportsOf = (file: string): string[] => {
+    const cached = localDepsCache.get(file)
+    if (cached) return cached
+    const deps: string[] = []
+    if (!file.endsWith('.vue')) {
+      try {
+        const source = readFileSync(file, 'utf8')
+        const parsed = parseSync(file, source)
+        if (!parsed.errors.length) {
+          for (const stmt of parsed.program.body) {
+            if (stmt.type === 'ImportDeclaration' && stmt.importKind === 'type') continue
+            if (stmt.type === 'ExportAllDeclaration' && stmt.exportKind === 'type') continue
+            if (stmt.type === 'ExportNamedDeclaration' && stmt.exportKind === 'type') continue
+            const spec = sourceOf(stmt)
+            if (!spec) continue
+            const target = project.resolveLocal(spec, dirname(file))
+            const resolved = target && project.sourceModule(target)
+            if (resolved && !resolved.endsWith('.vue')) deps.push(resolved)
+          }
+        }
+      } catch {
+        // Ignore unreadable helper files; audit focuses on statically inspectable files.
+      }
+    }
+    localDepsCache.set(file, deps)
+    return deps
+  }
+
+  const isSpecFile = (file: string) => /\.(?:spec|test)\.[cm]?[jt]sx?$/.test(file)
+  const isTestHelper = (file: string) => !isSpecFile(file) && (testSet.has(file) || TEST_HELPER_PATH.test(relative(project.root, file)))
+
+  for (const testFile of tests) {
+    if (!isSpecFile(testFile)) continue
+    const visited = new Set<string>([testFile])
+    const queue = [...localImportsOf(testFile)]
+    while (queue.length) {
+      const next = queue.pop()!
+      if (visited.has(next)) continue
+      visited.add(next)
+      if (!isTestHelper(next)) continue
+      if (!testSet.has(next)) helperFiles.add(next)
+      const importers = helperImporters.get(next) ?? new Set<string>()
+      importers.add(testFile)
+      helperImporters.set(next, importers)
+      for (const dep of localImportsOf(next)) {
+        if (!visited.has(dep)) queue.push(dep)
+      }
+    }
+  }
+
+  for (const setupFile of vitestSetupFiles) {
+    const visited = new Set<string>([setupFile])
+    const queue = [...localImportsOf(setupFile)]
+    while (queue.length) {
+      const next = queue.pop()!
+      if (visited.has(next)) continue
+      visited.add(next)
+      if (!isTestHelper(next)) continue
+      if (!testSet.has(next)) helperFiles.add(next)
+      setupScopeFiles.add(next)
+      for (const dep of localImportsOf(next)) {
+        if (!visited.has(dep)) queue.push(dep)
+      }
+    }
+  }
+
+  return { helperFiles, setupScopeFiles, helperImporters }
 }
 
 /** Collect static config evidence without importing or executing the target project's plugins. */
@@ -526,6 +995,7 @@ function configEvidence(file: string, seen = new Set<string>()) {
   const imports = new Map<string, string>()
   const packages = new Set<string>()
   const merged: string[] = []
+  const setupFiles: string[] = []
   let autoImport: { file: string; source: string; offset: number } | undefined
   seen.add(file)
 
@@ -540,6 +1010,16 @@ function configEvidence(file: string, seen = new Set<string>()) {
       if (node.type === 'VariableDeclarator' && node.id.type === 'Identifier' && node.init) {
         const source = sourceOf(node.init)
         if (source) imports.set(node.id.name, source)
+      }
+      if (node.type === 'Property' && propertyName(node) === 'setupFiles') {
+        const single = stringValue(node.value)
+        if (single) setupFiles.push(resolve(dirname(file), single))
+        else if (node.value.type === 'ArrayExpression') {
+          for (const el of node.value.elements) {
+            const val = el ? stringValue(el) : undefined
+            if (val) setupFiles.push(resolve(dirname(file), val))
+          }
+        }
       }
       if (node.type === 'Property' && propertyName(node) === 'alias') {
         if (node.value.type === 'ObjectExpression') {
@@ -597,8 +1077,9 @@ function configEvidence(file: string, seen = new Set<string>()) {
     autoImport ??= inherited.autoImport
     aliases.push(...inherited.aliases)
     for (const name of inherited.packages) packages.add(name)
+    setupFiles.push(...inherited.setupFiles)
   }
-  return { aliases, packages, autoImport }
+  return { aliases, packages, autoImport, setupFiles: [...new Set(setupFiles)] }
 }
 
 function covered(specifier: string, evidence: ReturnType<typeof configEvidence>): boolean {
@@ -612,7 +1093,7 @@ function covered(specifier: string, evidence: ReturnType<typeof configEvidence>)
   return false
 }
 
-type AddFinding = (kind: AuditKind, name: string, offset: number, message: string) => void
+type AddFinding = (kind: AuditKind, name: string, offset: number, message: string, binding?: string) => void
 
 export function auditProject(options: AuditOptions = {}, context: {
   registry?: Registry
@@ -652,12 +1133,40 @@ export function auditProject(options: AuditOptions = {}, context: {
         }
       })()
   const { registry, testRegistry, testRegistrySource } = resolvedRegistries
-  const effectiveTestRegistry = testRegistry ?? registry
+  // Preserve strict isolation when Vitest owns a missing dedicated dts output (e.g. dts: 'vitest-auto-imports.d.ts'),
+  // but when Vitest explicitly disables dts generation (dts: false) and has no dedicated registry, fall back to the
+  // application registry for risk auditing so audit never silently hides global-mock risks.
+  const vitestDisabledImportsDts = Boolean(graph && testRegistry && !testRegistry.sources.imports) && (() => {
+    const vitestImports = graph!.plugins.filter(usage => usage.configKind === 'vitest'
+      && (usage.plugin === 'unplugin-auto-import' || usage.capabilities.includes('script-imports')))
+    return vitestImports.length > 0 && vitestImports.every(usage => usage.options?.dts === false)
+  })()
+  const effectiveTestRegistry: Registry = testRegistry
+    ? {
+        sources: {
+          imports: testRegistry.sources.imports ?? (vitestDisabledImportsDts ? registry.sources.imports : undefined),
+          components: testRegistry.sources.components ?? registry.sources.components,
+        },
+        imports: testRegistry.sources.imports || !vitestDisabledImportsDts ? testRegistry.imports : registry.imports,
+        components: testRegistry.sources.components ? testRegistry.components : registry.components,
+        directives: testRegistry.sources.components ? testRegistry.directives : registry.directives,
+      }
+    : registry
+  const globallyRegisteredDirectives = project.globalRegistrations().directives
   const findings: AuditFinding[] = []
   const importsByFile = new Map<string, { local: string; imported: string; from: string; type: boolean }[]>()
-  const annotate = (file: string, source: string): AddFinding => (kind, name, offset, message) => {
+  const annotate = (file: string, source: string): AddFinding => (kind, name, offset, message, binding) => {
     const lines = source.slice(0, offset).split(/\r\n|\r|\n/)
-    findings.push({ kind, file, name, line: lines.length, column: lines.at(-1)!.length + 1, message })
+    const evidenceSource: AuditFinding['evidenceSource'] = kind === 'global-mock'
+      ? (vitestDisabledImportsDts ? 'app-registry-candidate' : 'confirmed-test-registry')
+      : (kind === 'global-component' || kind === 'global-directive')
+        ? 'confirmed-test-registry'
+        : undefined
+    findings.push({
+      kind, file, name, line: lines.length, column: lines.at(-1)!.length + 1, message,
+      ...(binding ? { binding } : {}),
+      ...(evidenceSource ? { evidenceSource } : {}),
+    })
   }
   const viteConfig = options.config === undefined ? findViteConfig(root) : resolve(root, options.config)
   const evidence = (file: string) => {
@@ -681,16 +1190,22 @@ export function auditProject(options: AuditOptions = {}, context: {
         : configName + ' still uses unplugin-auto-import. Compare its scope with Vite before removing the plugin.')
   }
 
-  const testFiles = new Set(tests)
-  const files = new Set([...tests, ...(vitest.length ? project.sourceFiles() : [])])
+  const vitestSetupFiles = [...new Set([
+    ...(vite?.setupFiles ?? []),
+    ...vitest.flatMap(config => config.setupFiles),
+  ])].filter(isFile)
+  const { helperFiles, setupScopeFiles, helperImporters } = discoverSharedTestHelpers(project, tests, vitestSetupFiles)
+  const testFiles = new Set([...tests, ...vitestSetupFiles, ...helperFiles])
+  const files = new Set([...testFiles, ...(vitest.length ? project.sourceFiles() : [])])
   for (const file of files) {
     const source = readFileSync(file, 'utf8')
     const add = annotate(file, source)
     const isTestFile = testFiles.has(file)
     const inspect = (code: string, filename: string, start: number) => {
-      const addAtOffset: AddFinding = (kind, name, offset, message) => add(kind, name, start + offset, message)
+      const addAtOffset: AddFinding = (kind, name, offset, message, binding) => add(kind, name, start + offset, message, binding)
       const result = parseSync(filename, code)
       if (result.errors.length) return
+      const testObjCtx = isTestFile ? buildTestObjectContext(file, result.program, project) : undefined
       walk(result.program, {
         enter(node) {
           if (isTestFile && node.type === 'ImportDeclaration') {
@@ -704,7 +1219,9 @@ export function auditProject(options: AuditOptions = {}, context: {
             }
             importsByFile.set(file, imports)
           }
-          if (isTestFile) testRisks(node, effectiveTestRegistry, addAtOffset)
+          if (isTestFile && testObjCtx) {
+            testRisks(node, effectiveTestRegistry, registry, globallyRegisteredDirectives, testObjCtx, addAtOffset)
+          }
           const specifier = sourceOf(node)
           if (!specifier || !isVirtual(specifier)) return
           const missing = vitest.filter(config => !covered(specifier, config))
@@ -733,7 +1250,14 @@ export function auditProject(options: AuditOptions = {}, context: {
     })
   }
   findings.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.column - b.column)
-  const byKind = { 'global-mock': 0, 'global-component': 0, 'git-submodule': 0, 'vitest-auto-import': 0, 'vitest-virtual-module': 0 }
+  const byKind: Record<AuditKind, number> = {
+    'global-mock': 0,
+    'global-component': 0,
+    'global-directive': 0,
+    'git-submodule': 0,
+    'vitest-auto-import': 0,
+    'vitest-virtual-module': 0,
+  }
   const mockFiles = new Set<string>()
   const symbols = new Map<string, number>()
   for (const finding of findings) {
@@ -749,7 +1273,7 @@ export function auditProject(options: AuditOptions = {}, context: {
     (from, directory) => project.resolveLocal(from, directory),
     path => project.sourceModule(path),
     project.srcDirs)
-  const preflight = preflightReport(project, registry, graph, directives, risks, entries)
+  const preflight = preflightReport(project, registry, graph, directives, risks, entries, globallyRegisteredDirectives)
 
   const references: (ConfigReference & { span?: SourceSpan })[] = graph
     ? [
@@ -779,9 +1303,12 @@ export function auditProject(options: AuditOptions = {}, context: {
 
   const includedTests = new Set(project.options.includeTests ? tests : [])
   const skippedTestFiles = discoveredTests.filter(file => !includedTests.has(file))
-  const tasks = buildTasks({ findings, registry, testRegistry: effectiveTestRegistry, importsByFile, directives, resolverRisks: risks, entries,
-    configReferences, manualDecisions: preflight.manualDecisions, nestedRepos: preflight.nestedRepos,
-    tests: preflight.tests, skippedTestFiles })
+  const tasks = buildTasks({
+    findings, registry, testRegistry: effectiveTestRegistry, importsByFile, directives, globallyRegisteredDirectives,
+    resolverRisks: risks, entries, configReferences, manualDecisions: preflight.manualDecisions,
+    nestedRepos: preflight.nestedRepos, tests: preflight.tests, skippedTestFiles,
+    setupFiles: setupScopeFiles, allTestFiles: tests, helperImporters,
+  })
 
   const hasTestSources = Boolean(testRegistry && (testRegistry.sources.imports || testRegistry.sources.components))
   return {

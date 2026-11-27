@@ -7,9 +7,8 @@ import pkg from '../package.json'
 import { auditProject } from './audit'
 import { CAPABILITIES } from './config-graph'
 import type { AutoImportCapability } from './config-graph'
-import { finalizeMigration, planMigration, verifyMigration } from './lifecycle'
-import type { MigrationPlan, VerificationOptions } from './lifecycle'
-import type { IsolatedVerification, VerificationGate } from './lifecycle-files'
+import { finalizeMigration, planMigration } from './lifecycle'
+import type { MigrationOptions, MigrationPlan } from './lifecycle'
 import { countFindings, formatDiagnostic, formatFileLine } from './report'
 import { check, migrate, openSession } from './run'
 import type { SessionOptions } from './run'
@@ -27,6 +26,7 @@ interface Flags {
   reportUnknownComponents?: boolean | string
   ignoreComponents?: string | string[]
   ignoreDirectives?: string | string[]
+  globalDirectives?: string | string[]
   externalStyles?: string | string[]
   exclude?: string | string[]
   srcDirs?: string | string[]
@@ -37,8 +37,6 @@ interface Flags {
   allowNestedRepos?: string | string[]
   apply?: boolean
   capabilities?: string | string[]
-  verifyCmd?: string | string[]
-  allowIncompleteVerification?: boolean
   includeTests?: boolean | string
   testUnimportItems?: string
   testImportsDts?: string
@@ -162,7 +160,7 @@ function printCompleteness(completeness: MigrationCompleteness) {
     ? ' (selected scope complete)' : ''
   print(`Completeness — ${completeness.status}${scopeNote}${detail}`)
   print(completeness.status === 'completed'
-    ? 'Migration complete — scoped files and tests were scanned with no manual findings left.'
+    ? 'Migration complete (static check only; project verification not run) — scoped files and tests were scanned with no manual findings left.'
     : 'Migration not complete — resolve the states above. Use --fail-on-incomplete to fail CI on this state.')
 }
 
@@ -171,17 +169,13 @@ const lifecycleIncomplete = (plan: Pick<MigrationPlan, 'completeness' | 'project
   incomplete(plan.completeness) || plan.projectExit.status !== 'completed'
 
 function lifecycleExitCode(
-  command: 'plan' | 'verify' | 'finalize',
+  command: 'plan' | 'finalize',
   result: MigrationPlan & { dryRun?: boolean },
   flags: Flags,
 ): number {
   if (scanFailed(result.scanStatus, flags)) return 2
   const strictFail = enabled(flags.failOnIncomplete) && lifecycleIncomplete(result)
   if (command === 'plan') return strictFail ? 1 : 0
-  if (command === 'verify') {
-    const ready = result.status === 'ready' || result.status === 'already-clean'
-    return ready && !strictFail ? 0 : 1
-  }
   const succeeded = result.dryRun || result.status === 'completed' || result.status === 'already-clean'
   return succeeded && !strictFail ? 0 : 1
 }
@@ -212,12 +206,14 @@ cli.command('migrate [...paths]', 'Insert explicit imports and report manual wor
   .option('--dry-run', 'Preview changes without writing files')
   .option('--fail-on-incomplete', 'Exit with status 1 unless no manual, skipped, or unscanned test work remains')
   .option('--allow-nested-repos <list>', 'Allow edits in listed nested repository roots, or all')
+  .option('--global-directives <list>', 'Comma-separated directives explicitly opted in for application-level global registration')
   .action(async (paths: string[], flags: Flags) => {
     const opened = await openSession(sessionOptions(paths, flags))
     const dryRun = enabled(flags.dryRun)
     const nested = split(flags.allowNestedRepos)
     const allowNestedRepos = nested?.includes('all') ? true : nested
-    const result = migrate(opened, { dryRun, allowNestedRepos, strictCompleteness: enabled(flags.strictCompleteness) })
+    const globalDirectives = split(flags.globalDirectives)
+    const result = migrate(opened, { dryRun, allowNestedRepos, globalDirectives, strictCompleteness: enabled(flags.strictCompleteness) })
     if (flags.json) print(JSON.stringify({ ...result, dryRun }, null, 2))
     else {
       for (const file of result.changed) print(`${dryRun ? 'Would update' : 'Updated'} ${relative(opened.project.root, file)}`)
@@ -303,8 +299,11 @@ cli.command('audit', 'Inspect test and repository risks before migration')
       if (directives.length) {
         print(`Directive strategy — ${directives.length}`)
         for (const directive of directives) {
+          const modeNote = directive.registeredGlobally
+            ? 'already registered globally at runtime'
+            : `default local explicit import; opt in via --global-directives ${directive.name.replace(/^v-/, '')}`
           print(`  ${directive.name} ${directive.occurrences} occurrence(s) in ${directive.files} file(s)`
-            + ` · prefer one application-level registration${directive.module ? ` (${directive.module})` : ''}`)
+            + ` · ${modeNote}${directive.module ? ` (${directive.module})` : ''}`)
         }
       }
       if (result.configReferences.length) {
@@ -330,24 +329,17 @@ cli.command('audit', 'Inspect test and repository risks before migration')
     if (flags.failOnFindings && result.findings.length) process.exitCode = 1
   })
 
-function lifecycleOptions(flags: Flags): VerificationOptions {
+function lifecycleOptions(flags: Flags): MigrationOptions {
   if (cli.args.length) throw new Error('This command does not accept positional paths. Use --root to select the project.')
   const { mode: _mode, paths: _paths, report: _report, ...common } = sessionOptions([], { ...flags, includeTests: true })
   const capabilities = split(flags.capabilities)
   if (capabilities && (!capabilities.length || capabilities.some(value => !CAPABILITIES.includes(value as AutoImportCapability)))) {
     throw new Error(`Invalid capability list. Expected one or more of ${CAPABILITIES.join(', ')}.`)
   }
-  const verifyCommands = flags.verifyCmd === undefined ? undefined : [flags.verifyCmd].flat().map(input => {
-    const qualified = /^(build|typecheck|test|lint)=(.*)$/s.exec(input)
-    const command = qualified ? qualified[2] : input
-    if (!command.trim()) throw new Error('Expected a verification command.')
-    return qualified ? { command, gates: [qualified[1] as VerificationGate] } : command
-  })
   const nested = split(flags.allowNestedRepos)
   const allowNestedRepos = nested?.includes('all') ? true : nested
   return { ...common, categories: split(flags.category) as Category[] | undefined,
-    capabilities: capabilities as AutoImportCapability[] | undefined, verifyCommands, allowNestedRepos,
-    allowIncompleteVerification: enabled(flags.allowIncompleteVerification) }
+    capabilities: capabilities as AutoImportCapability[] | undefined, allowNestedRepos }
 }
 
 function formatLifecycleJson<T extends MigrationPlan>(plan: T, detailed: boolean): T | Record<string, unknown> {
@@ -362,13 +354,22 @@ function formatLifecycleJson<T extends MigrationPlan>(plan: T, detailed: boolean
       ...deletion,
       relativeFile: relative(plan.root, deletion.file) || '.',
     })),
+    dependencyRemovals: plan.dependencyRemovals.map(removal => ({
+      ...removal,
+      relativeFile: relative(plan.root, removal.file) || '.',
+    })),
   }
 }
 
-function printPlan(plan: MigrationPlan, verification?: IsolatedVerification) {
+function printPlan(plan: MigrationPlan) {
   const path = (file: string) => relative(plan.root, file) || '.'
   print(`Migration ${plan.status} · scan ${plan.scanStatus}`)
-  if (plan.status === 'already-clean') print('No legacy auto-import infrastructure remains. Keep the project verification checks running.')
+  print(`Stages — static migration ${plan.stages.staticMigration} · infrastructure cleanup ${plan.stages.infrastructureCleanup} · project verification ${plan.stages.projectVerification}`)
+  print(`Static detection — imports ${plan.staticDetection.imports} · components ${plan.staticDetection.components} · directives ${plan.staticDetection.directives}`)
+  if (plan.stages.staticMigration === 'unverified') {
+    print('Note — staticMigration is unverified (imports registry removed); --fail-on-incomplete validates infrastructure cleanup only. Run real typecheck, lint, test, and build to verify source code.')
+  }
+  if (plan.status === 'already-clean') print('No legacy auto-import infrastructure remains. Run real project verification (typecheck, lint, test, build) in the workspace or a Git worktree.')
   print(`Target capabilities — ${plan.targetCapabilities.join(', ') || 'none'}`)
   print(`Detected capabilities — ${plan.detectedCapabilities.join(', ') || 'none'}`)
   print(`Findings — ${describeCounts(plan.findingsSummary)}`)
@@ -388,9 +389,11 @@ function printPlan(plan: MigrationPlan, verification?: IsolatedVerification) {
   for (const usage of plan.configGraph.plugins) print(`Plugin ${usage.plugin} in ${path(usage.configFile)}`)
   for (const { usage, reasons } of plan.retainedPlugins) print(`Keep ${usage.plugin} in ${path(usage.configFile)} · ${reasons.join(' ')}`)
   for (const { usage, reasons } of plan.unresolvedPlugins) print(`Unresolved ${usage.plugin} in ${path(usage.configFile)} · ${reasons.join(' ')}`)
-  for (const edit of plan.plannedEdits) print(edit.pending
-    ? `Pending edit ${path(edit.file)} · ${edit.reason}` : `Edit ${path(edit.file)} · ${edit.reason}\n${edit.diff}`)
+  for (const edit of plan.plannedEdits) print(`Edit ${path(edit.file)} · ${edit.reason}\n${edit.diff}`)
   for (const deletion of plan.plannedDeletions) print(`Delete ${path(deletion.file)} · ${deletion.reason}`)
+  for (const removal of plan.dependencyRemovals) {
+    print(`Remove dependency ${removal.plugin} (${path(removal.file)}) · run \`${removal.command}\``)
+  }
   for (const [label, issues] of [['Blocker', plan.blockers], ['Manual review', plan.manualReview]] as const) {
     for (const issue of issues) {
       const extraFiles = issue.files && issue.files.length > 1 ? ` (+${issue.files.length - 1} more)` : ''
@@ -405,16 +408,7 @@ function printPlan(plan: MigrationPlan, verification?: IsolatedVerification) {
     : plan.projectExit.remainingPlugins
   print(`Project exit — ${plan.projectExit.status}${remaining.length ? ` · remaining: ${remaining.join(', ')}` : ''}`)
   printCompleteness(plan.completeness)
-  if (verification) {
-    const sourceTag = 'commandSource' in verification && verification.commandSource ? ` [${verification.commandSource}]` : ''
-    print(`Isolated verification ${verification.status}${sourceTag}${'reason' in verification ? ' · ' + verification.reason : ''}`)
-    if (verification.missingGates?.length) print(`Missing verification gates — ${verification.missingGates.join(', ')}`)
-    if (verification.verificationWaiver) print(`Verification waiver — ${verification.verificationWaiver.reason}`)
-    if ('commands' in verification) for (const command of verification.commands) {
-      print(`${command.passed ? 'Passed' : 'Failed'} ${command.command} (${command.durationMs} ms)`)
-      if (!command.passed && command.stderr) print(command.stderr.trimEnd())
-    }
-  }
+  print(`Verification — ${plan.verification.status} (required: ${plan.verification.requiredChecks.join(', ')}) · ${plan.verification.message}`)
 }
 
 cli.command('plan', 'Plan capability-driven plugin removal')
@@ -429,24 +423,8 @@ cli.command('plan', 'Plan capability-driven plugin removal')
     process.exitCode = lifecycleExitCode('plan', result, flags)
   })
 
-cli.command('verify', 'Verify plugin removal in an isolated project copy')
-  .option('--capabilities <list>', 'Comma-separated migration capabilities')
-  .option('--verify-cmd <cmd>', 'Verification command, optionally prefixed by build=, typecheck=, test= or lint=. Repeat for more.')
-  .option('--allow-incomplete-verification', 'Explicitly accept missing required verification gates')
-  .option('--allow-nested-repos <list>', 'Allow edits in listed nested repository roots, or all')
-  .option('--fail-on-incomplete', 'Exit with status 1 unless the migration and project exit are complete')
-  .option('--detailed', 'Include full before/after file payloads in JSON output')
-  .action((flags: Flags) => {
-    const result = verifyMigration(lifecycleOptions(flags))
-    if (flags.json) print(JSON.stringify(formatLifecycleJson(result, enabled(flags.detailed)), null, 2))
-    else printPlan(result, result.isolatedVerification)
-    process.exitCode = lifecycleExitCode('verify', result, flags)
-  })
-
 cli.command('finalize', 'Preview or apply safe migration cleanup')
   .option('--capabilities <list>', 'Comma-separated migration capabilities')
-  .option('--verify-cmd <cmd>', 'Verification command, optionally prefixed by build=, typecheck=, test= or lint=. Repeat for more.')
-  .option('--allow-incomplete-verification', 'Explicitly accept missing required verification gates')
   .option('--allow-nested-repos <list>', 'Allow edits in listed nested repository roots, or all')
   .option('--dry-run', 'Preview without making changes (default)')
   .option('--apply', 'Apply safe cleanup to the project')
@@ -456,16 +434,16 @@ cli.command('finalize', 'Preview or apply safe migration cleanup')
     const result = finalizeMigration({ ...lifecycleOptions(flags), apply: enabled(flags.apply), dryRun: enabled(flags.dryRun) })
     if (flags.json) print(JSON.stringify(formatLifecycleJson(result, enabled(flags.detailed)), null, 2))
     else {
-      printPlan(result, result.isolatedVerification)
+      printPlan(result)
       if (result.dryRun) print('Dry run. No files written.')
       else if (result.applied) {
         print(`Applied ${result.appliedEdits.length} edit(s) and ${result.appliedDeletions.length} deletion(s). Apply state: ${result.applyState}.`)
         if (result.applyState === 'partial') {
-          print(`Safe partial cleanup applied. Target 2 is not complete: ${result.manualReview.length} manual review item(s) remain. Resolve them and re-run finalize.`)
+          print(`Safe partial cleanup applied. Infrastructure cleanup is not complete: ${result.manualReview.length} manual review item(s) remain. Resolve them and re-run plan.`)
         } else if (result.projectExit.status !== 'completed') {
           const remaining = result.projectExit.remainingCapabilities.join(', ') || result.projectExit.remainingPlugins.join(', ') || 'untargeted work'
-          print(`Selected capabilities reached exit, but project-wide Target 2 is not complete (remaining: ${remaining}).`)
-        } else print('Target 2 reached for the project.')
+          print(`Selected capabilities reached exit, but project-wide infrastructure cleanup is not complete (remaining: ${remaining}).`)
+        } else print('Infrastructure cleanup complete for the project. Real project verification has not been run — execute typecheck, lint, test, and build in the workspace or a Git worktree.')
       } else print('No changes applied.')
     }
     process.exitCode = lifecycleExitCode('finalize', result, flags)
@@ -481,7 +459,7 @@ try {
   const optionsEnd = argv.indexOf('--')
   for (let index = 2; index < (optionsEnd === -1 ? argv.length : optionsEnd); index++) {
     if (['--json', '--dry-run', '--apply', '--include-tests', '--share-test-registry', '--fail-on-findings', '--fail-on-incomplete',
-      '--report-unknown-components', '--strict-completeness', '--detailed', '--allow-incomplete-verification'].includes(argv[index])) argv[index] += '=true'
+      '--report-unknown-components', '--strict-completeness', '--detailed'].includes(argv[index])) argv[index] += '=true'
   }
   cli.parse(argv, { run: false })
   if (cli.matchedCommand) await cli.runMatchedCommand()

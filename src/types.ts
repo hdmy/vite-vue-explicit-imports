@@ -57,6 +57,7 @@ export interface Finding {
 export type AgentTaskKind =
   | 'test-global-mock'
   | 'test-global-component'
+  | 'test-global-directive'
   | 'high-frequency-directive'
   | 'resolver-side-effects'
   | 'style-coverage'
@@ -92,8 +93,16 @@ export interface AgentTask {
   sourceResolution: TaskSourceResolution
   /** Module candidates when more than one source is observed; never a guess. */
   candidates?: string[]
+  /** Distinguishes confirmed test-registry bindings from app-registry candidate risks (e.g. when Vitest sets `dts: false`). */
+  evidenceSource?: 'confirmed-test-registry' | 'app-registry-candidate'
+  /** Binding relied upon under auto-import or test globals (e.g. `vi.stubGlobal('useRoute')`, `global.components.ElButton`). */
+  originalBinding?: string
+  /** Explicit binding observed or required after migration (e.g. `import { useRoute } from 'vue-router'`). */
+  currentBinding?: string
   autoFixable: boolean
   affectedFiles: string[]
+  /** Test files affected through a Vitest setup file or shared test helper. */
+  affectedTestFiles?: string[]
   locations?: AgentTaskLocation[]
   suggestedAction: string
   verification: string[]
@@ -142,6 +151,8 @@ export interface MigrationCompleteness {
   skippedSources: number
   /** Discovered application entry files outside the configured `srcDirs` discovery roots. */
   outOfScopeEntries?: number
+  /** Explicit path filters matching existing files/directories outside `srcDirs`. */
+  outOfScopePaths?: number
   /** Unapplied changes: pending fixable findings in migrate dry-runs, or unapplied planned file operations in lifecycle plans. */
   pending: number
   /** Completion of the selected batch/capability scope, excluding broader scope omissions. */

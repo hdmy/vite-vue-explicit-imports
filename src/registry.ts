@@ -4,6 +4,7 @@ import type { Node } from 'oxc-parser'
 import { walk } from 'oxc-walker'
 import { dirname, join, resolve } from 'pathe'
 import { globSync } from 'tinyglobby'
+import { insidePath } from './boundary'
 import { isFile, Project } from './project'
 
 export interface ImportEntry {
@@ -12,6 +13,7 @@ export interface ImportEntry {
   from: string
   filePath?: string
   type?: boolean
+  unresolvedReason?: string
 }
 
 export interface ComponentEntry extends ImportEntry {
@@ -102,8 +104,8 @@ export function assertRegistryReady(project: Project, registry: Registry): void 
         + "or disable imports via --category or mode: { imports: 'off' }.")
     }
   }
-  const requiresComponentRegistry = modes.directives !== 'off'
-    || (modes.components !== 'off' && (!options.reportUnknownComponents || options.componentsDts !== undefined))
+  const requiresComponentRegistry = (modes.components !== 'off' || modes.directives !== 'off')
+    && (!options.reportUnknownComponents || options.componentsDts !== undefined)
   if (requiresComponentRegistry && !registry.sources.components) {
     throw new Error('Missing components registry (components.d.ts). '
       + (options.componentsDts !== undefined ? 'Configured path: ' + resolve(root, options.componentsDts) + '. ' : '')
@@ -239,28 +241,109 @@ function elementPlusComponents(root: string): string[] | undefined {
   return names
 }
 
+function hasDeclaredExport(file: string, exportName: string, root: string, seen = new Set<string>()): boolean {
+  if (seen.has(file) || seen.size > 400) return false
+  seen.add(file)
+  let program: ReturnType<typeof dtsProgram>
+  try { program = dtsProgram(file) } catch { return false }
+  for (const statement of program.body) {
+    if (statement.type === 'ExportAllDeclaration') {
+      const target = resolveDeclaration(root, file, statement.source.value)
+      if (target && hasDeclaredExport(target, exportName, root, seen)) return true
+      continue
+    }
+    if (statement.type !== 'ExportNamedDeclaration') continue
+    if (statement.declaration?.type === 'VariableDeclaration') {
+      if (statement.declaration.declarations.some(item => item.id.type === 'Identifier' && item.id.name === exportName)) return true
+    }
+    if (statement.specifiers.some(spec => staticName(spec.exported) === exportName)) return true
+  }
+  return false
+}
+
+const elementPlusLoadingDirectiveCache = new Map<string, boolean>()
+
+function elementPlusHasLoadingDirective(root: string): boolean {
+  if (elementPlusLoadingDirectiveCache.has(root)) return elementPlusLoadingDirectiveCache.get(root)!
+  let found = false
+  try {
+    const loadingDts = resolve(root, 'es/components/loading/index.d.ts')
+    if (isFile(loadingDts) && hasDeclaredExport(loadingDts, 'ElLoadingDirective', root)) found = true
+    if (!found) {
+      const entry = packageTypes(root)
+      if (entry && hasDeclaredExport(entry, 'ElLoadingDirective', root)) found = true
+    }
+  } catch {
+    found = false
+  }
+  elementPlusLoadingDirectiveCache.set(root, found)
+  return found
+}
+
 /**
- * Fill components missing from a hand-maintained `components.d.ts` from the installed Element Plus
- * package. Requires project evidence and verified package exports; style gating stays in analysis.
+ * Fill components (and verified directives) missing from a hand-maintained `components.d.ts`
+ * from the installed Element Plus package. Requires project evidence and verified package exports;
+ * style gating stays in analysis.
  */
 function elementPlusFallback(project: Project, registry: Registry): void {
-  if (project.modes.components === 'off') return
+  if (project.modes.components === 'off' && project.modes.directives === 'off') return
   const mapped = [...registry.components.values(), ...registry.directives.values()]
     .some(entry => !entry.filePath && (entry.from === 'element-plus' || entry.from.startsWith('element-plus/')))
   if (!mapped && !project.declaresElementPlus()) return
   const root = project.resolvePackageRoot('element-plus')
-  const names = root ? elementPlusComponents(root) : undefined
-  if (!root || !names) return
-  const ignored = new Set((project.options.ignoreComponents ?? [])
-    .flatMap(name => [name, kebabCase(name), pascalCase(name)]))
-  for (const name of names.sort()) {
-    if (!/^El[A-Z]/.test(name) || ignored.has(name)) continue
-    const pascalName = pascalCase(name)
-    const kebabName = kebabCase(pascalName)
-    if (registry.components.has(pascalName) || registry.components.has(kebabName)) continue
-    const entry: ComponentEntry = { from: 'element-plus', exportName: name, local: name, pascalName, kebabName }
-    registry.components.set(pascalName, entry)
-    registry.components.set(kebabName, entry)
+  if (!root) return
+  if (project.modes.components !== 'off') {
+    const names = elementPlusComponents(root)
+    if (names) {
+      const ignored = new Set((project.options.ignoreComponents ?? [])
+        .flatMap(name => [name, kebabCase(name), pascalCase(name)]))
+      for (const name of names.sort()) {
+        if (!/^El[A-Z]/.test(name) || ignored.has(name)) continue
+        const pascalName = pascalCase(name)
+        const kebabName = kebabCase(pascalName)
+        if (registry.components.has(pascalName) || registry.components.has(kebabName)) continue
+        const entry: ComponentEntry = { from: 'element-plus', exportName: name, local: name, pascalName, kebabName }
+        registry.components.set(pascalName, entry)
+        registry.components.set(kebabName, entry)
+      }
+    }
+  }
+  if (project.modes.directives !== 'off' && !registry.directives.has('loading')) {
+    const ignored = project.options.ignoreDirectives?.some(ignore =>
+      kebabCase(ignore.replace(/^v(?=[A-Z])/, '').replace(/^v-/, '')) === 'loading')
+    if (!ignored && elementPlusHasLoadingDirective(root)) {
+      registry.directives.set('loading', {
+        from: 'element-plus', exportName: 'ElLoadingDirective', local: 'vLoading', name: 'loading',
+      })
+    }
+  }
+}
+
+function resolveRegistryLocalPath(
+  project: Project, registryFile: string, from: string,
+): { filePath?: string; unresolvedReason?: string } {
+  if (!from.startsWith('.')) return { filePath: project.resolveLocal(from, dirname(registryFile)) }
+  const concrete = (candidate: string) => project.sourceModule(candidate) ?? (isFile(candidate) ? candidate : undefined)
+  const direct = resolve(dirname(registryFile), from)
+  if (insidePath(project.root, registryFile)) {
+    // An in-project registry always resolves relative to its own directory; never guess sibling srcDirs.
+    return { filePath: concrete(direct) ?? direct }
+  }
+  // External registry outside project root: accept only an explicit direct path into the project
+  // or a path explicitly anchored at project root via a configured srcDir prefix (e.g. `./src/...`).
+  const directConcrete = concrete(direct)
+  if (directConcrete && insidePath(project.root, directConcrete)) return { filePath: directConcrete }
+  const normalizedFrom = from.replace(/^\.\//, '')
+  const anchoredAtRoot = project.srcDirs.some(dir => {
+    const cleanDir = dir.replace(/^\.\/|\/$/g, '')
+    return cleanDir !== '' && cleanDir !== '.' && (normalizedFrom === cleanDir || normalizedFrom.startsWith(cleanDir + '/'))
+  })
+  if (anchoredAtRoot) {
+    const rootCandidate = concrete(resolve(project.root, from))
+    if (rootCandidate && insidePath(project.root, rootCandidate)) return { filePath: rootCandidate }
+  }
+  return {
+    unresolvedReason: `Could not safely resolve relative path '${from}' from external registry '${registryFile}' without guessing its original directory.`,
   }
 }
 
@@ -269,8 +352,13 @@ export function loadRegistry(project: Project, discover = true, excludeFiles?: R
   const registry: Registry = { sources: {}, imports: new Map(), components: new Map(), directives: new Map() }
   const packages = { 'element-plus/es': 'element-plus', 'ant-design-vue/es': 'ant-design-vue', ...options.packageSpecifiers }
   const normalize = (file: string, local: string, from: string, exportName: string): ImportEntry => {
-    const filePath = project.resolveLocal(from, dirname(file))
-    if (filePath) return { from: project.aliasFor(filePath, filePath.endsWith('.vue')) ?? from, exportName, local, filePath }
+    const resolved = resolveRegistryLocalPath(project, file, from)
+    if (resolved.filePath) {
+      return { from: project.aliasFor(resolved.filePath, resolved.filePath.endsWith('.vue')) ?? from, exportName, local, filePath: resolved.filePath }
+    }
+    if (resolved.unresolvedReason) {
+      return { from, exportName, local, unresolvedReason: resolved.unresolvedReason }
+    }
     return { from: Object.hasOwn(packages, from) ? packages[from as keyof typeof packages] : from, exportName, local }
   }
   const addImport = (file: string, local: string, from: string, exportName: string, type = false) => {

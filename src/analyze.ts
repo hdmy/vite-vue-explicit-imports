@@ -336,7 +336,20 @@ export function namedSpecifier({ exportName, local }: ImportRequest): string {
   return exportName === local ? local : `${exportName} as ${local}`
 }
 
-export function analyzeFile(file: string, source: string, project: Project, registry: Registry): Analysis {
+export interface AnalyzeOptions {
+  /** In-memory source overrides for application entry files (used during dry-run global directive re-analysis). */
+  overrides?: ReadonlyMap<string, string>
+  /** Directives blocked from automatic per-file fallback (e.g. conflicting custom global registration). */
+  blockedDirectives?: ReadonlyMap<string, string>
+}
+
+export function analyzeFile(
+  file: string,
+  source: string,
+  project: Project,
+  registry: Registry,
+  analyzeOptions?: AnalyzeOptions,
+): Analysis {
   file = resolve(project.root, file)
   const analysis: Analysis = { file, source, findings: [], scripts: [], status: 'complete', diagnostics: [] }
   const diagnose = (code: DiagnosticCode, severity: DiagnosticSeverity, message: string, offset?: number, detail?: string) => {
@@ -526,7 +539,9 @@ export function analyzeFile(file: string, source: string, project: Project, regi
         }
       }
       const reportUnknown = project.options.reportUnknownComponents !== false
-      const globals = reportUnknown ? project.globalRegistrations(file) : undefined
+      const globals = (project.modes.components !== 'off' || project.modes.directives !== 'off')
+        ? project.globalRegistrations(file, analyzeOptions?.overrides)
+        : undefined
       const unavailable = selfClosingSetup ? 'Expand the self-closing <script setup /> before adding imports.'
         : unresolvedMetadata ? UNRESOLVED_METADATA
         : hasScript && !setup ? 'This template requires a manual Options API binding.' : undefined
@@ -616,7 +631,8 @@ export function analyzeFile(file: string, source: string, project: Project, regi
               reason: 'Vue could not resolve the template directive and it is missing from the registry.',
             })
           }
-          if (entry && !(setup && bindings.has(entry.local)) && !registeredDirectives.names.has(name)) {
+          const blockedDirectiveReason = analyzeOptions?.blockedDirectives?.get(name)
+          if (entry && !(setup && bindings.has(entry.local)) && !registeredDirectives.names.has(name) && (!globals?.directives.has(name) || blockedDirectiveReason)) {
             const reuse = reuseImport(entry, normal)
             const canRegister = normal && options && registeredDirectives.writable
             if (canRegister) {
@@ -632,7 +648,7 @@ export function analyzeFile(file: string, source: string, project: Project, regi
               : unresolvedMetadata ? UNRESOLVED_METADATA
               : 'Could not safely edit the Options API directives registry.'
             add(entry, 'directives', offset, false, setup?.target ?? (canRegister ? normal.target : undefined),
-              unresolvedMetadata || (hasScript && !setup && !canRegister) ? unavailableDirective : undefined,
+              blockedDirectiveReason ?? (unresolvedMetadata || (hasScript && !setup && !canRegister) ? unavailableDirective : undefined),
               canRegister ? { kind: 'directives', entry: `${camelName}: ${entry.local}`, label: camelName } : undefined, reuse)
           }
         }
@@ -672,7 +688,8 @@ export function analyzeFile(file: string, source: string, project: Project, regi
       : undefined
     const typeImport = !request.type && binding?.typeOnly && binding.imported === request.exportName
       && sameSource(binding.source, entry) ? binding : undefined
-    const blocked = (!request.type && entry.type ? 'The registry exposes this name only as a type.' : undefined)
+    const blocked = entry.unresolvedReason
+      ?? (!request.type && entry.type ? 'The registry exposes this name only as a type.' : undefined)
       ?? reason
       ?? (request.type ? undefined : unverifiedEffects.get(request.local))
       ?? ambiguous

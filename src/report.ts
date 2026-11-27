@@ -34,7 +34,7 @@ export interface CompletenessInput {
   /** Present only when a safety gate blocks the migration. */
   blocked?: number
   testScope?: Pick<TestScope, 'skipped'>
-  sourceScope?: Pick<SourceScope, 'skipped' | 'empty' | 'outOfScopeEntries'>
+  sourceScope?: Pick<SourceScope, 'skipped' | 'empty' | 'outOfScopeEntries' | 'outOfScopePaths'>
   /** Detected capabilities outside the selected target. */
   untargetedCapabilities?: number
 }
@@ -45,11 +45,12 @@ export function migrationCompleteness({ scanStatus, manual = 0, skipped = 0, pen
   const skippedTests = testScope?.skipped ?? 0
   const skippedSources = sourceScope?.skipped ?? 0
   const outOfScopeEntries = sourceScope?.outOfScopeEntries?.length ?? 0
+  const outOfScopePaths = sourceScope?.outOfScopePaths?.length ?? 0
   const reasons: CompletenessReason[] = []
   if (blocked) reasons.push('blocked')
   if (manual) reasons.push('manual')
   if (skipped) reasons.push('skipped')
-  if (skippedSources || skippedTests || outOfScopeEntries || untargetedCapabilities) reasons.push('incomplete-scope')
+  if (skippedSources || skippedTests || outOfScopeEntries || outOfScopePaths || untargetedCapabilities) reasons.push('incomplete-scope')
   if (pending) reasons.push('pending-changes')
   if (sourceScope?.empty) reasons.push('empty-scope')
   if (scanStatus === 'failed') reasons.push('scan-failed')
@@ -57,7 +58,11 @@ export function migrationCompleteness({ scanStatus, manual = 0, skipped = 0, pen
   const status = blocked ? 'blocked' : reasons.length ? 'incomplete' : 'completed'
   const scopeReasons = reasons.filter(reason => reason !== 'incomplete-scope')
   const scopeStatus = blocked ? 'blocked' : scopeReasons.length ? 'incomplete' : 'completed'
-  return { status, reasons, scanStatus, manual, skipped, skippedTests, skippedSources, outOfScopeEntries, pending, scopeStatus }
+  return {
+    status, reasons, scanStatus, manual, skipped, skippedTests, skippedSources, outOfScopeEntries,
+    ...(outOfScopePaths ? { outOfScopePaths } : {}),
+    pending, scopeStatus,
+  }
 }
 
 export function sortDiagnostics(diagnostics: readonly ScanDiagnostic[]): ScanDiagnostic[] {

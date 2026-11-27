@@ -1,9 +1,7 @@
-import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'pathe'
-import { build } from 'vite'
 import { afterEach, expect, test, vi } from 'vitest'
-import { discoverVerificationCommands, discoverVerificationPlan, finalizeMigration, planMigration, verifyMigration } from '../src/index'
+import { detectPackageManager, finalizeMigration, planMigration } from '../src/index'
 
 const fault = vi.hoisted(() => ({ target: '' }))
 vi.mock('node:fs', async importOriginal => {
@@ -22,8 +20,6 @@ const auto = "import AutoImport from 'unplugin-auto-import/vite'"
 const components = "import Components from 'unplugin-vue-components/vite'"
 const declarations = "export {}; declare global { const ref: typeof import('vue').ref }"
 const componentsDts = "export {}; declare module 'vue' { interface GlobalComponents { Panel: typeof import('vue')['Transition'] } }"
-const pass = 'node -e "console.log(\'isolated ok\')"'
-const syntheticGates = { command: pass, gates: ['build', 'typecheck'] as ('build' | 'typecheck')[] }
 
 function project(files: Record<string, string>): string {
   const root = mkdtempSync(resolve('test/.tmp-lifecycle-'))
@@ -91,8 +87,9 @@ test.each([
     manualReview: [{ code: 'resolver-side-effects', message: expect.stringContaining(pkg) }] })
   const plan = planMigration({ root, externalStyles: [pkg] })
   expect(plan.status).toBe('ready')
-  expect(plan.plannedEdits).toHaveLength(2)
+  expect(plan.plannedEdits).toHaveLength(1)
   expect(plan.plannedEdits.every(edit => !edit.after?.includes('unplugin-vue-components'))).toBe(true)
+  expect(plan.dependencyRemovals).toMatchObject([{ plugin: 'unplugin-vue-components' }])
 })
 
 test('handles separate Vite and Vitest registries and keeps unknown dynamic configs for review', () => {
@@ -114,8 +111,8 @@ test('handles separate Vite and Vitest registries and keeps unknown dynamic conf
   expect(all.status).toBe('manual-review')
   expect(all.manualReview.some(item => item.code === 'dynamic-config')).toBe(true)
   expect(all.plannedEdits).toHaveLength(2)
-  const result = finalizeMigration({ root, apply: true, verifyCommands: [syntheticGates] })
-  expect(result).toMatchObject({ status: 'manual-review', applied: true, isolatedVerification: { status: 'passed' } })
+  const result = finalizeMigration({ root, apply: true })
+  expect(result).toMatchObject({ status: 'manual-review', applied: true, verification: { status: 'not-run' } })
   expect(read(root, 'vite.web.config.ts')).toContain('Components(makeOptions())')
 })
 
@@ -126,8 +123,8 @@ test('blocks relevant audit findings while an unselected capability remains outs
     'components.d.ts': componentsDts,
     'test/sample.test.ts': 'globalThis.ref = vi.fn()',
   })
-  const result = verifyMigration({ root, categories: ['imports'], verifyCommands: [syntheticGates] })
-  expect(result).toMatchObject({ status: 'blocked', isolatedVerification: { status: 'skipped' }, plannedEdits: [] })
+  const result = planMigration({ root, categories: ['imports'] })
+  expect(result).toMatchObject({ status: 'blocked', plannedEdits: [] })
   expect(result.blockers).toContainEqual(expect.objectContaining({ code: 'global-mock' }))
   expect(planMigration({ root, categories: ['components'] }).blockers).toEqual([])
 })
@@ -135,10 +132,10 @@ test('blocks relevant audit findings while an unselected capability remains outs
 test.each([
   ['src/bad.ts', 'const =', 'failed'],
   ['src/Bad.vue', '<template lang="pug">div</template>', 'partial'],
-])('blocks isolated verification when the scan for %s is incomplete', (file, source, scanStatus) => {
+])('blocks lifecycle plan and finalize when the scan for %s is incomplete', (file, source, scanStatus) => {
   const root = project({ [file]: source })
-  expect(verifyMigration({ root, verifyCommands: [syntheticGates] })).toMatchObject({ status: 'blocked', scanStatus,
-    blockers: [{ code: 'incomplete-scan' }], isolatedVerification: { status: 'skipped' } })
+  expect(planMigration({ root })).toMatchObject({ status: 'blocked', scanStatus, blockers: [{ code: 'incomplete-scan' }] })
+  expect(finalizeMigration({ root, apply: true })).toMatchObject({ status: 'blocked', applied: false, scanStatus, blockers: [{ code: 'incomplete-scan' }] })
 })
 
 function installFixtureDependency(root: string, pkg: string, exports: string | Record<string, string>,
@@ -147,11 +144,6 @@ function installFixtureDependency(root: string, pkg: string, exports: string | R
   mkdirSync(dependency, { recursive: true })
   writeFileSync(resolve(dependency, 'package.json'), JSON.stringify({ name: pkg, type: 'module', exports }))
   writeFileSync(resolve(dependency, entry), source)
-}
-
-function linkFixtureTools(root: string, ...packages: string[]) {
-  mkdirSync(resolve(root, 'node_modules'), { recursive: true })
-  for (const pkg of packages) symlinkSync(resolve('node_modules', pkg), resolve(root, 'node_modules', pkg))
 }
 
 function teardownProject() {
@@ -178,21 +170,34 @@ void ref
   }
 }
 
-test('previews and applies config, ESLint, JSONC and manifest cleanup idempotently', () => {
+test('previews and applies config, ESLint, and JSONC cleanup while delegating dependency removal to native package manager', () => {
   const files = teardownProject()
   const root = project(files)
-  const preview = finalizeMigration({ root, dryRun: true, verifyCommands: ['exit 42'] })
-  expect(preview).toMatchObject({ status: 'ready', dryRun: true, applied: false })
+  const preview = finalizeMigration({ root, dryRun: true })
+  expect(preview).toMatchObject({
+    status: 'ready',
+    dryRun: true,
+    applied: false,
+    stages: { staticMigration: 'completed', infrastructureCleanup: 'incomplete', projectVerification: 'not-run' },
+    verification: { status: 'not-run' },
+  })
   expect(preview.plannedEdits.map(edit => edit.file.split('/').at(-1)?.slice())).toEqual([
-    'vite.config.ts', '.eslintrc.json', 'tsconfig.json', 'package.json',
+    'vite.config.ts', '.eslintrc.json', 'tsconfig.json',
   ])
   expect(preview.plannedDeletions).toHaveLength(3)
+  expect(preview.dependencyRemovals).toMatchObject([{
+    plugin: 'unplugin-auto-import',
+    command: 'npm uninstall unplugin-auto-import',
+  }])
   for (const [file, content] of Object.entries(files)) expect(read(root, file)).toBe(content)
-  expect(verifyMigration({ root })).toMatchObject({ status: 'manual-review', isolatedVerification: { status: 'skipped',
-    reason: expect.stringContaining('--verify-cmd') } })
-  expect(finalizeMigration({ root, apply: true })).toMatchObject({ applied: false, status: 'blocked' })
-  expect(finalizeMigration({ root, apply: true, verifyCommands: [syntheticGates] })).toMatchObject({
-    status: 'completed', applied: true, appliedDeletions: expect.arrayContaining([resolve(root, 'auto-imports.d.ts')]),
+
+  const applied = finalizeMigration({ root, apply: true })
+  expect(applied).toMatchObject({
+    status: 'completed',
+    applied: true,
+    appliedDeletions: expect.arrayContaining([resolve(root, 'auto-imports.d.ts')]),
+    stages: { staticMigration: 'completed', infrastructureCleanup: 'incomplete', projectVerification: 'not-run' },
+    verification: { status: 'not-run' },
   })
   expect(read(root, 'vite.config.ts')).toContain('/* preserve, please */')
   expect(read(root, 'vite.config.ts')).toContain('next(), // keep this comment')
@@ -200,8 +205,33 @@ test('previews and applies config, ESLint, JSONC and manifest cleanup idempotent
   expect(read(root, 'tsconfig.json')).toContain('// keep this comment')
   expect(read(root, 'tsconfig.json')).not.toContain('"files"')
   expect(JSON.parse(read(root, '.eslintrc.json'))).toEqual({ root: true, extends: ['eslint:recommended'] })
-  expect(JSON.parse(read(root, 'package.json')).devDependencies).toEqual({ other: '^2' })
-  expect(finalizeMigration({ root, apply: true })).toMatchObject({ status: 'already-clean', applied: false, plannedEdits: [], plannedDeletions: [] })
+  // package.json is preserved for native package manager removal
+  expect(JSON.parse(read(root, 'package.json')).devDependencies).toEqual({ 'unplugin-auto-import': '^1', other: '^2' })
+
+  // Before native package manager uninstall, plan reports manual-review instead of already-clean
+  const pendingDep = planMigration({ root })
+  expect(pendingDep).toMatchObject({
+    status: 'manual-review',
+    plannedEdits: [],
+    plannedDeletions: [],
+    dependencyRemovals: [{ plugin: 'unplugin-auto-import' }],
+    manualReview: [expect.objectContaining({ code: 'remove-dependencies', owner: 'agent' })],
+    stages: { staticMigration: 'unverified', infrastructureCleanup: 'incomplete', projectVerification: 'not-run' },
+    staticDetection: { imports: 'unavailable-no-registry' },
+  })
+
+  // Simulate native package manager uninstall
+  writeFileSync(resolve(root, 'package.json'), JSON.stringify({ type: 'module', devDependencies: { other: '^2' } }, null, 2) + '\n')
+  expect(finalizeMigration({ root, apply: true })).toMatchObject({
+    status: 'already-clean',
+    applied: false,
+    plannedEdits: [],
+    plannedDeletions: [],
+    dependencyRemovals: [],
+    stages: { staticMigration: 'unverified', infrastructureCleanup: 'completed', projectVerification: 'not-run' },
+    staticDetection: { imports: 'unavailable-no-registry' },
+    verification: { status: 'not-run' },
+  })
   expect(exists(root, '.explicit-imports-report.json')).toBe(false)
 })
 
@@ -235,54 +265,17 @@ test('retains empty globals when imported into a complex ESLint config', () => {
   expect(preview.manualReview).toContainEqual(expect.objectContaining({ code: 'unhandled-consumer' }))
 })
 
-test('verifies pure AutoImport exit with real Vite and TypeScript using ancestor workspace dependencies', () => {
-  const files = teardownProject()
-  files['src/main.ts'] = "import { ref } from 'vue'; export const answer = ref(42).value"
-  const dir = project(Object.fromEntries(Object.entries(files).map(([file, contents]) => ['apps/web/' + file, contents])))
-  const root = resolve(dir, 'apps/web')
-  writeFileSync(resolve(dir, 'pnpm-workspace.yaml'), 'packages: ["apps/*"]')
-  symlinkSync(resolve('node_modules'), resolve(dir, 'node_modules'))
-  const result = verifyMigration({ root, verifyCommands: [
-    'node ../../node_modules/vite/bin/vite.js build',
-    'node ../../node_modules/typescript/bin/tsc --noEmit',
-    'test -f dist/index.html && test ! -f auto-imports.d.ts',
-  ] })
-  if (result.isolatedVerification.status === 'failed') {
-    throw new Error(result.isolatedVerification.commands.filter(command => !command.passed)
-      .map(command => command.stdout + command.stderr).join('\n'))
-  }
-  expect(result).toMatchObject({ status: 'ready', isolatedVerification: { status: 'passed',
-    commands: [{ passed: true, exitCode: 0 }, { passed: true, exitCode: 0 }, { passed: true, exitCode: 0 }] } })
-  for (const [file, content] of Object.entries(files)) expect(read(root, file)).toBe(content)
-  expect(exists(root, 'dist')).toBe(false)
-}, 180_000)
-
-test('aborts the real cleanup when removing the generated declarations breaks tsc', () => {
-  const files = teardownProject()
-  files['auto-imports.d.ts'] += '\ndeclare global { const generatedGlobal: number }'
-  files['src/main.ts'] = 'export const answer = generatedGlobal'
-  const root = project(files)
-  symlinkSync(resolve('node_modules'), resolve(root, 'node_modules'))
-  const result = finalizeMigration({ root, apply: true, allowIncompleteVerification: true, verifyCommands: [
-    'node node_modules/typescript/bin/tsc --noEmit', pass,
-  ] })
-  expect(result).toMatchObject({ status: 'blocked', applied: false, isolatedVerification: {
-    status: 'failed', commands: [{ passed: false, stdout: expect.stringContaining('generatedGlobal') }, { passed: true }],
-  } })
-  for (const [file, content] of Object.entries(files)) expect(read(root, file)).toBe(content)
-})
-
 test('rolls back edits and deletions when a real-workspace replacement fails', () => {
   const files = teardownProject()
   const root = project(files)
-  fault.target = resolve(root, 'package.json')
-  const result = finalizeMigration({ root, apply: true, verifyCommands: [syntheticGates] })
+  fault.target = resolve(root, 'tsconfig.json')
+  const result = finalizeMigration({ root, apply: true })
   expect(result).toMatchObject({ status: 'blocked', applied: false, blockers: [{ code: 'apply-failed',
     message: expect.stringContaining('Injected write error') }] })
   for (const [file, content] of Object.entries(files)) expect(read(root, file)).toBe(content)
 })
 
-test('marks isolation unverified for external shared config and leaves the parent manifest untouched', () => {
+test('keeps external shared config for manual review and leaves the parent manifest untouched', () => {
   const workspace = project({
     'pnpm-workspace.yaml': 'packages: ["apps/*"]',
     'package.json': '{"devDependencies":{"unplugin-auto-import":"1"}}',
@@ -290,8 +283,8 @@ test('marks isolation unverified for external shared config and leaves the paren
     'base.ts': auto + '\nexport default { plugins: [AutoImport({ dts: false, imports: [] })] }',
   })
   const root = resolve(workspace, 'apps/web')
-  const result = verifyMigration({ root, verifyCommands: [syntheticGates] })
-  expect(result).toMatchObject({ status: 'manual-review', isolatedVerification: { status: 'unverified' }, plannedEdits: [] })
+  const result = planMigration({ root })
+  expect(result).toMatchObject({ status: 'manual-review', plannedEdits: [] })
   expect(read(workspace, 'package.json')).toContain('unplugin-auto-import')
 })
 
@@ -309,27 +302,6 @@ test('cleans unused static ESLint imports and reads while preserving unrelated s
   expect(plan.plannedEdits).toHaveLength(2)
   expect(plan.plannedEdits.every(edit => !edit.after?.includes('.eslintrc-auto-import.json'))).toBe(true)
   expect(plan.plannedEdits.find(edit => edit.file.endsWith('.mjs'))?.after).toContain('export default [];')
-})
-
-test('blocks without writing the real project when removing the legacy plugin breaks a working Vite build', async () => {
-  const files = teardownProject()
-  files['src/main.ts'] = "import 'virtual:fixture-generated-by-plugin'"
-  const root = project(files)
-  linkFixtureTools(root, 'vite', 'vue')
-  installFixtureDependency(root, 'unplugin-auto-import', { './vite': './vite.mjs' }, 'vite.mjs', `
-    export default () => ({
-      name: 'virtual-fixture',
-      resolveId(id) { if (id === 'virtual:fixture-generated-by-plugin') return '\\0' + id },
-      load(id) { if (id === '\\0virtual:fixture-generated-by-plugin') return 'export default 42' },
-    })
-  `)
-  await expect(build({ root, logLevel: 'silent', build: { write: false } })).resolves.toBeDefined()
-  const result = finalizeMigration({ root, apply: true, allowIncompleteVerification: true, verifyCommands: ['node node_modules/vite/bin/vite.js build'] })
-  expect(result).toMatchObject({ status: 'blocked', applied: false, isolatedVerification: {
-    status: 'failed', commands: [{ passed: false, stderr: expect.stringContaining('virtual:fixture-generated-by-plugin') }],
-  } })
-  for (const [file, content] of Object.entries(files)) expect(read(root, file)).toBe(content)
-  expect(exists(root, 'dist')).toBe(false)
 })
 
 test.each(['unimportItems', 'importsDts', 'componentsDts'] as const)('rejects an explicitly missing test registry %s', key => {
@@ -362,64 +334,12 @@ test('keeps components while migrating directives and allows a directives-only p
   expect(retained.retainedPlugins).toMatchObject([{ reasons: [expect.stringContaining('template-components')] }])
   expect(retained.plannedDeletions).toEqual([])
   writeFileSync(resolve(root, 'vite.config.ts'), originalConfig.replace('Components()', 'Components({ dirs: [] })'))
-  const exclusive = verifyMigration({ root, categories: ['directives'], verifyCommands: [syntheticGates] })
+  const exclusive = planMigration({ root, categories: ['directives'] })
   expect(exclusive).toMatchObject({ status: 'ready', targetCapabilities: ['template-directives', 'generated-type-declarations'],
     plannedDeletions: [{ file: resolve(root, 'components.d.ts') }], retainedPlugins: [] })
 })
 
-test('verifies an actual mixed-config Vite build after exiting only script imports', () => {
-  const root = project({
-    'vite.config.ts': auto + '\n' + components + '\nexport default { plugins: [AutoImport(), Components()] }',
-    'auto-imports.d.ts': declarations,
-    'components.d.ts': componentsDts,
-    'package.json': '{"type":"module","devDependencies":{"unplugin-auto-import":"1","unplugin-vue-components":"1"}}',
-    'index.html': '<script type="module" src="/src/main.ts"></script>',
-    'src/main.ts': 'export const value = 1',
-  })
-  linkFixtureTools(root, 'vite')
-  installFixtureDependency(root, 'unplugin-vue-components', { './vite': './vite.mjs' }, 'vite.mjs', `
-    export default () => ({
-      name: 'components-fixture',
-      transformIndexHtml: () => [{ tag: 'meta', attrs: { name: 'components-fixture-retained' }, injectTo: 'head' }],
-    })
-  `)
-  const result = finalizeMigration({ root, apply: true, categories: ['imports'], allowIncompleteVerification: true, verifyCommands: [
-    'node node_modules/vite/bin/vite.js build',
-    'node -e "if (!require(\'node:fs\').readFileSync(\'dist/index.html\', \'utf8\').includes(\'components-fixture-retained\')) process.exit(1)"',
-  ] })
-  expect(result).toMatchObject({ status: 'completed', applied: true, isolatedVerification: { status: 'passed' } })
-  expect(read(root, 'vite.config.ts')).toContain('Components()')
-  expect(exists(root, 'components.d.ts')).toBe(true)
-  expect(exists(root, 'auto-imports.d.ts')).toBe(false)
-  expect(exists(root, 'dist')).toBe(false)
-  expect(JSON.parse(read(root, 'package.json')).devDependencies).toEqual({ 'unplugin-vue-components': '1' })
-})
-
-test('runs separate Vite and Vitest commands for distinct configurations in the same isolated replica', () => {
-  const root = project({
-    'vite.config.ts': auto + '\nexport default { plugins: [AutoImport()] }',
-    'vitest.unit.config.ts': auto + '\nexport default { plugins: [AutoImport({ dts: "./unit.auto-imports.d.ts" })], test: { include: ["test/unit.test.ts"] } }',
-    'auto-imports.d.ts': declarations,
-    'unit.auto-imports.d.ts': "export {}; declare global { const expect: typeof import('vitest').expect }",
-    'index.html': '<script type="module" src="/src/main.ts"></script>',
-    'src/main.ts': 'export const value = 1',
-    'test/unit.test.ts': "import { expect, test } from 'vitest'; test('uses explicit imports', () => expect(1 + 1).toBe(2))",
-  })
-  linkFixtureTools(root, 'vite', 'vitest')
-  const commands = [
-    'node node_modules/vite/bin/vite.js build --config vite.config.ts',
-    'node node_modules/vitest/vitest.mjs run --config vitest.unit.config.ts',
-  ]
-  const result = verifyMigration({ root, allowIncompleteVerification: true, verifyCommands: commands })
-  expect(result).toMatchObject({ status: 'ready', isolatedVerification: {
-    status: 'passed', commands: commands.map(command => ({ command, passed: true })),
-  } })
-  expect(read(root, 'vitest.unit.config.ts')).toContain('AutoImport(')
-  expect(exists(root, 'unit.auto-imports.d.ts')).toBe(true)
-  expect(exists(root, 'dist')).toBe(false)
-})
-
-test('applies to the selected workspace package and verifies npm tsconfig extends without editing the parent manifest', () => {
+test('applies to the selected workspace package without editing the parent manifest', () => {
   const workspace = project({
     'pnpm-workspace.yaml': 'packages: ["apps/*"]',
     'package.json': '{"devDependencies":{"unplugin-auto-import":"1"}}',
@@ -428,11 +348,10 @@ test('applies to the selected workspace package and verifies npm tsconfig extend
     'apps/web/tsconfig.json': '{"extends":"@fixture/tsconfig/base.json","include":["src","."],"files":["auto-imports.d.ts"]}',
     'apps/web/src/main.ts': 'export const answer = 42',
   })
-  linkFixtureTools(workspace, 'typescript')
   installFixtureDependency(workspace, '@fixture/tsconfig', { './base.json': './base.json' }, 'base.json', '{"compilerOptions":{"strict":true}}')
   const root = resolve(workspace, 'apps/web')
-  const result = finalizeMigration({ root, apply: true, allowIncompleteVerification: true, verifyCommands: ['node ../../node_modules/typescript/bin/tsc --noEmit'] })
-  expect(result).toMatchObject({ status: 'manual-review', applied: true, isolatedVerification: { status: 'passed' },
+  const result = finalizeMigration({ root, apply: true })
+  expect(result).toMatchObject({ status: 'manual-review', applied: true, verification: { status: 'not-run' },
     manualReview: [{ code: 'workspace-dependency', file: resolve(workspace, 'package.json') }] })
   expect(exists(root, 'auto-imports.d.ts')).toBe(false)
   expect(read(workspace, 'package.json')).toBe('{"devDependencies":{"unplugin-auto-import":"1"}}')
@@ -440,47 +359,10 @@ test('applies to the selected workspace package and verifies npm tsconfig extend
 
 test('reports an explicitly missing config and leaves dry-run and failed apply read-only', () => {
   const root = project({ 'src/main.ts': 'export const value = 1' })
-  const options = { root, config: 'missing.vite.ts', verifyCommands: ['touch should-not-exist'] }
+  const options = { root, config: 'missing.vite.ts' }
   expect(finalizeMigration({ ...options, dryRun: true })).toMatchObject({ status: 'blocked', dryRun: true, applied: false, scanStatus: 'failed' })
   expect(finalizeMigration({ ...options, apply: true })).toMatchObject({ status: 'blocked', applied: false })
-  expect(exists(root, 'should-not-exist')).toBe(false)
   expect(exists(root, '.explicit-imports-report.json')).toBe(false)
-})
-
-test('requires verification before deleting non-empty generated declarations even without glob coverage', () => {
-  const nonEmptyRoot = project({
-    'vite.config.ts': auto + '\nexport default { plugins: [AutoImport()] }',
-    'auto-imports.d.ts': 'export {}\ndeclare global { const generatedGlobal: number }',
-    'tsconfig.json': '{"include":["src/**/*.ts"],"files":["./auto-imports.d.ts"]}',
-    'src/main.ts': 'export const value = generatedGlobal',
-  })
-  const plan = planMigration({ root: nonEmptyRoot })
-  expect(plan.plannedDeletions).toMatchObject([{
-    file: resolve(nonEmptyRoot, 'auto-imports.d.ts'), requiresVerification: true,
-  }])
-  const blocked = finalizeMigration({ root: nonEmptyRoot, apply: true })
-  expect(blocked).toMatchObject({
-    status: 'blocked', applied: false, blockers: [{ code: 'verification-incomplete' }],
-  })
-  expect(exists(nonEmptyRoot, 'auto-imports.d.ts')).toBe(true)
-  expect(read(nonEmptyRoot, 'tsconfig.json')).toContain('auto-imports.d.ts')
-
-  const emptyRoot = project({
-    'vite.config.ts': auto + '\nexport default { plugins: [AutoImport()] }',
-    'auto-imports.d.ts': 'export {}\n',
-    'tsconfig.json': '{"include":["src/**/*.ts"],"files":["./auto-imports.d.ts"]}',
-    'src/main.ts': 'export const value = 1',
-  })
-  expect(planMigration({ root: emptyRoot }).plannedDeletions).toMatchObject([{
-    file: resolve(emptyRoot, 'auto-imports.d.ts'), requiresVerification: false,
-  }])
-  expect(finalizeMigration({ root: emptyRoot, apply: true })).toMatchObject({
-    status: 'blocked', applied: false, blockers: [{ code: 'verification-incomplete' }],
-  })
-  expect(exists(emptyRoot, 'auto-imports.d.ts')).toBe(true)
-  const applied = finalizeMigration({ root: emptyRoot, apply: true, verifyCommands: [syntheticGates] })
-  expect(applied).toMatchObject({ status: 'completed', applied: true })
-  expect(exists(emptyRoot, 'auto-imports.d.ts')).toBe(false)
 })
 
 test('retains package dependencies still referenced by project scripts, Vue SFCs, or package.json scripts', () => {
@@ -495,6 +377,7 @@ test('retains package dependencies still referenced by project scripts, Vue SFCs
   expect(scriptPlan).toMatchObject({
     status: 'manual-review',
     manualReview: [{ code: 'retained-dependency', file: resolve(scriptRoot, 'package.json') }],
+    dependencyRemovals: [],
   })
   expect(scriptPlan.plannedEdits.map(edit => edit.file)).not.toContain(resolve(scriptRoot, 'package.json'))
 
@@ -508,6 +391,7 @@ test('retains package dependencies still referenced by project scripts, Vue SFCs
   expect(pkgScriptPlan).toMatchObject({
     status: 'manual-review',
     manualReview: [{ code: 'retained-dependency', file: resolve(pkgScriptRoot, 'package.json') }],
+    dependencyRemovals: [],
   })
   expect(pkgScriptPlan.plannedEdits.map(edit => edit.file)).not.toContain(resolve(pkgScriptRoot, 'package.json'))
 
@@ -521,6 +405,7 @@ test('retains package dependencies still referenced by project scripts, Vue SFCs
   })
   const mixedRefPlan = planMigration({ root: mixedRefRoot })
   expect(mixedRefPlan.manualReview.filter(item => item.code === 'retained-dependency')).toHaveLength(2)
+  expect(mixedRefPlan.dependencyRemovals).toEqual([])
   expect(mixedRefPlan.plannedEdits.map(edit => edit.file)).not.toContain(resolve(mixedRefRoot, 'package.json'))
 
   const commentOnlyRoot = project({
@@ -532,7 +417,8 @@ test('retains package dependencies still referenced by project scripts, Vue SFCs
   })
   const commentOnlyPlan = planMigration({ root: commentOnlyRoot })
   expect(commentOnlyPlan.manualReview.filter(item => item.code === 'retained-dependency')).toEqual([])
-  expect(commentOnlyPlan.plannedEdits.map(edit => edit.file)).toContain(resolve(commentOnlyRoot, 'package.json'))
+  expect(commentOnlyPlan.plannedEdits.map(edit => edit.file)).not.toContain(resolve(commentOnlyRoot, 'package.json'))
+  expect(commentOnlyPlan.dependencyRemovals).toMatchObject([{ plugin: 'unplugin-auto-import' }])
 })
 
 test('protects nested Git repository configs, generated files, and consumers during plan and finalize until explicitly allowed', () => {
@@ -553,15 +439,15 @@ test('protects nested Git repository configs, generated files, and consumers dur
       code: 'git-boundary', file: resolve(sharedConfigRoot, 'src/shared/config.ts'),
     })]),
   })
-  const withheld = finalizeMigration({ root: sharedConfigRoot, apply: true, verifyCommands: [syntheticGates] })
+  const withheld = finalizeMigration({ root: sharedConfigRoot, apply: true })
   expect(withheld).toMatchObject({ status: 'manual-review', applied: false })
   expect(read(sharedConfigRoot, 'src/shared/config.ts')).toContain('AutoImport()')
   expect(exists(sharedConfigRoot, 'auto-imports.d.ts')).toBe(true)
 
   const allowed = finalizeMigration({
-    root: sharedConfigRoot, apply: true, allowNestedRepos: ['src/shared'], verifyCommands: [syntheticGates],
+    root: sharedConfigRoot, apply: true, allowNestedRepos: ['src/shared'],
   })
-  expect(allowed).toMatchObject({ status: 'completed', applied: true, isolatedVerification: { status: 'passed' } })
+  expect(allowed).toMatchObject({ status: 'completed', applied: true, verification: { status: 'not-run' } })
   expect(read(sharedConfigRoot, 'src/shared/config.ts')).not.toContain('AutoImport()')
   expect(exists(sharedConfigRoot, 'auto-imports.d.ts')).toBe(false)
 
@@ -571,7 +457,7 @@ test('protects nested Git repository configs, generated files, and consumers dur
     'src/shared/auto-imports.d.ts': declarations,
     'src/main.ts': 'export const value = 1',
   })
-  const generatedResult = finalizeMigration({ root: generatedInNestedRoot, apply: true, verifyCommands: [syntheticGates] })
+  const generatedResult = finalizeMigration({ root: generatedInNestedRoot, apply: true })
   expect(generatedResult).toMatchObject({
     status: 'manual-review',
     plannedDeletions: [],
@@ -709,11 +595,8 @@ test('cleans up functional vite.web.config.mts while preserving Vue, Router, I18
   expect(viteEdit.after).toContain('VueI18nPlugin()')
   expect(viteEdit.after).toContain('UnoCSS()')
 
-  const pkgEdit = plan.plannedEdits.find(edit => edit.file === resolve(root, 'package.json'))!
-  expect(pkgEdit.after).not.toContain('unplugin-auto-import')
-  expect(pkgEdit.after).not.toContain('unplugin-vue-components')
-  expect(pkgEdit.after).toContain('unplugin-vue-router')
-  expect(pkgEdit.after).toContain('unocss')
+  expect(plan.plannedEdits.map(edit => edit.file)).not.toContain(resolve(root, 'package.json'))
+  expect(plan.dependencyRemovals.map(item => item.plugin)).toEqual(['unplugin-auto-import', 'unplugin-vue-components'])
 
   // Dynamic plugin config must land in unresolvedPlugins and never report status: 'ready'
   const dynamicRoot = project({
@@ -735,124 +618,6 @@ test('cleans up functional vite.web.config.mts while preserving Vue, Router, I18
   )
 })
 
-test('discovers non-mutating verification commands from package.json and respects package manager runner', () => {
-  const pnpmRoot = project({
-    'pnpm-lock.yaml': 'lockfileVersion: 9.0\n',
-    'package.json': JSON.stringify({
-      scripts: {
-        typecheck: 'vue-tsc --noEmit',
-        lint: 'eslint . --fix',
-        lintcheck: 'eslint .',
-        test: 'vitest',
-        'test:unit': 'vitest run',
-        'test:e2e': 'playwright test',
-        dev: 'vite dev',
-        'build:web': 'vite build -c vite.web.config.mts',
-      },
-    }),
-  })
-  expect(discoverVerificationCommands(pnpmRoot)).toEqual([
-    'pnpm run typecheck',
-    'pnpm run lintcheck',
-    'pnpm run test:unit',
-    'pnpm run build:web',
-  ])
-
-  const yarnRoot = project({
-    'package.json': JSON.stringify({
-      packageManager: 'yarn@4.0.0',
-      scripts: {
-        'type-check': 'tsc --noEmit',
-        lint: 'eslint . --fix',
-        test: 'vitest --watch',
-        build: 'vite build',
-      },
-    }),
-  })
-  expect(discoverVerificationCommands(yarnRoot)).toEqual([
-    'yarn type-check',
-    'yarn build',
-  ])
-})
-
-test('auto-discovers package.json scripts during verify and finalize, allows explicit override, and fails on regenerated files', () => {
-  const files = {
-    'vite.config.ts': auto + '\nexport default { plugins: [AutoImport()] }',
-    'auto-imports.d.ts': declarations,
-    'src/main.ts': 'export const ok = 1\n',
-    'package.json': JSON.stringify({
-      type: 'module',
-      scripts: {
-        typecheck: 'node -e "process.exit(0)"',
-        build: 'node -e "const fs = require(\'node:fs\'); if (fs.existsSync(\'auto-imports.d.ts\')) process.exit(1)"',
-      },
-      devDependencies: { 'unplugin-auto-import': '^19.0.0' },
-    }),
-  }
-  const root = project(files)
-
-  // Auto-discovered commands run when verifyCommands is omitted
-  const verified = verifyMigration({ root })
-  expect(verified).toMatchObject({
-    status: 'ready',
-    isolatedVerification: {
-      status: 'passed',
-      commandSource: 'discovered',
-      commands: [
-        { command: 'npm run typecheck', passed: true },
-        { command: 'npm run build', passed: true },
-      ],
-    },
-  })
-
-  // Explicit verifyCommands overrides auto-discovery
-  const explicit = verifyMigration({ root, verifyCommands: [syntheticGates] })
-  expect(explicit).toMatchObject({
-    status: 'ready',
-    isolatedVerification: {
-      status: 'passed',
-      commandSource: 'explicit',
-      commands: [{ command: pass, passed: true }],
-    },
-  })
-
-  expect(verifyMigration({ root, verifyCommands: ['npm run typecheck && npm run build'] })).toMatchObject({
-    status: 'manual-review', isolatedVerification: { commandSource: 'explicit', missingGates: ['typecheck', 'build'] },
-  })
-  expect(verifyMigration({ root, verifyCommands: ["echo 'vite build; tsc --noEmit'"] })).toMatchObject({
-    isolatedVerification: { commandSource: 'explicit', missingGates: ['typecheck', 'build'] },
-  })
-
-  // Fails if a verification command regenerates a deleted generated file, leaving workspace untouched
-  const regenRoot = project({
-    ...files,
-    // The script regenerates the deleted file indirectly, so the safety net (not the static
-    // consumer check) must catch it during isolated verification.
-    'scripts/regenerate.mjs': "import { writeFileSync } from 'node:fs'\nwriteFileSync('auto-imports.d.ts', 'export {}')\n",
-    'package.json': JSON.stringify({
-      type: 'module',
-      scripts: {
-        typecheck: 'node -e "process.exit(0)"',
-        build: 'node scripts/regenerate.mjs',
-      },
-      devDependencies: { 'unplugin-auto-import': '^19.0.0' },
-    }),
-  })
-  const blocked = finalizeMigration({ root: regenRoot, apply: true })
-  expect(blocked).toMatchObject({
-    status: 'blocked',
-    applied: false,
-    isolatedVerification: {
-      status: 'failed',
-      commandSource: 'discovered',
-      reason: expect.stringContaining('regenerated deleted file: auto-imports.d.ts'),
-    },
-  })
-  expect(exists(regenRoot, 'auto-imports.d.ts')).toBe(true)
-  expect(read(regenRoot, 'vite.config.ts')).toContain('AutoImport()')
-})
-
-
 test('plans and finalizes AutoImport with VueRouterAutoImports and fixed outputs', () => {
   const root = project({
     'vite.config.ts': auto + `\nimport { VueRouterAutoImports } from 'unplugin-vue-router'
@@ -860,17 +625,35 @@ test('plans and finalizes AutoImport with VueRouterAutoImports and fixed outputs
     'auto-imports.d.ts': declarations,
   })
   expect(planMigration({ root })).toMatchObject({ status: 'ready', plannedRemovals: [{ plugin: 'unplugin-auto-import' }] })
-  expect(finalizeMigration({ root, apply: true, verifyCommands: [syntheticGates] })).toMatchObject({ status: 'completed', applied: true })
+  expect(finalizeMigration({ root, apply: true })).toMatchObject({ status: 'completed', applied: true })
   expect(read(root, 'vite.config.ts')).not.toContain('AutoImport(')
 })
 
-test('requires verification for manifest-only legacy dependency removal', () => {
-  const root = project({ 'package.json': '{"devDependencies":{"unplugin-auto-import":"1"}}' })
-  expect(finalizeMigration({ root, apply: true })).toMatchObject({
-    status: 'blocked', applied: false, blockers: [{ code: 'verification-incomplete' }],
+test('delegates manifest-only legacy dependency removal to native package manager without editing package.json', () => {
+  const root = project({
+    'pnpm-lock.yaml': 'lockfileVersion: 9.0\n',
+    'package.json': '{"devDependencies":{"unplugin-auto-import":"1"}}',
+    'src/main.ts': 'export const ok = 1\n',
   })
+  expect(detectPackageManager(root)).toBe('pnpm')
+  const plan = planMigration({ root })
+  expect(plan).toMatchObject({
+    status: 'manual-review',
+    plannedEdits: [],
+    plannedDeletions: [],
+    dependencyRemovals: [{
+      plugin: 'unplugin-auto-import',
+      packageManager: 'pnpm',
+      command: 'pnpm remove unplugin-auto-import',
+    }],
+    manualReview: [expect.objectContaining({ code: 'remove-dependencies', owner: 'agent' })],
+    stages: { staticMigration: 'unverified', infrastructureCleanup: 'incomplete', projectVerification: 'not-run' },
+    staticDetection: { imports: 'unavailable-no-registry' },
+    verification: { status: 'not-run' },
+  })
+  const finalized = finalizeMigration({ root, apply: true })
+  expect(finalized).toMatchObject({ status: 'manual-review', applied: false })
   expect(read(root, 'package.json')).toContain('unplugin-auto-import')
-  expect(finalizeMigration({ root, apply: true, verifyCommands: [syntheticGates] })).toMatchObject({ status: 'completed', applied: true })
 })
 
 test.each([true, false])('gates resolver removal on entry-linked Element Plus styles (%s)', reachable => {
@@ -887,15 +670,14 @@ test.each([true, false])('gates resolver removal on entry-linked Element Plus st
   expect(planMigration({ root, externalStyles: ['element-plus'] }).plannedRemovals).toHaveLength(1)
 })
 
-test('uses an inline Vue custom element rule before and after isolated cleanup', () => {
+test('uses an inline Vue custom element rule statically before and after cleanup', () => {
   const root = project({
     'vite.config.ts': components + "\nimport vue from '@vitejs/plugin-vue'; export default { plugins: [vue({ template: { compilerOptions: { isCustomElement: tag => tag.startsWith('Tres') || tag === 'primitive' } } }), Components()] }",
     'components.d.ts': 'export {}',
     'src/App.vue': '<template><TresCanvas><TresMesh/><primitive/></TresCanvas></template>',
   })
-  const verified = verifyMigration({ root, verifyCommands: [syntheticGates] })
-  expect(verified).toMatchObject({ status: 'ready', scanStatus: 'complete', findingsSummary: { total: 0 } })
-  expect(finalizeMigration({ root, apply: true, verifyCommands: [syntheticGates] })).toMatchObject({ status: 'completed', applied: true })
+  expect(planMigration({ root })).toMatchObject({ status: 'ready', scanStatus: 'complete', findingsSummary: { total: 0 } })
+  expect(finalizeMigration({ root, apply: true })).toMatchObject({ status: 'completed', applied: true })
 })
 
 test('flags unresolvable Vue compiler options as an incomplete scan without inventing unknown component findings', () => {
@@ -930,7 +712,7 @@ test.each([true, false])('requires every HTML app to cover the resolver theme be
     'src/admin.ts': bothCovered ? "import './main'" : 'export {}',
   })
   const plan = planMigration({ root })
-  const finalized = finalizeMigration({ root, apply: true, verifyCommands: [syntheticGates] })
+  const finalized = finalizeMigration({ root, apply: true })
   if (bothCovered) {
     expect(plan.plannedRemovals).toHaveLength(1)
     expect(finalized).toMatchObject({ status: 'completed', applied: true })
@@ -962,59 +744,13 @@ test.each([true, false])('counts plugin registrations in finalize only when a Vu
     `,
     'src/plugin.ts': "export default { install(app) { app.component('LegacyWidget', {}); app.directive('legacy', {}) } }",
   })
-  const result = finalizeMigration({ root, apply: true, verifyCommands: [syntheticGates] })
+  const result = finalizeMigration({ root, apply: true })
   if (installed) {
-    expect(result).toMatchObject({ status: 'completed', applied: true, isolatedVerification: { status: 'passed' } })
+    expect(result).toMatchObject({ status: 'completed', applied: true, verification: { status: 'not-run' } })
   } else {
     expect(result).toMatchObject({ status: 'blocked', applied: false, findingsSummary: { components: 2, directives: 1 } })
     expect(read(root, 'vite.config.ts')).toBe(config)
   }
-})
-
-test.each([
-  ['lint only', { lintcheck: 'eslint .' }, ['typecheck', 'build']],
-  ['build only', { build: pass }, ['typecheck']],
-])('blocks auto-discovered verification for TypeScript teardown with %s', (_name, scripts, missingGates) => {
-  const config = auto + '\nexport default { plugins: [AutoImport()] }'
-  const manifest = JSON.stringify({ scripts, devDependencies: { 'unplugin-auto-import': '1' } })
-  const root = project({
-    'vite.config.js': config,
-    'src/main.js': 'export const ok = 1',
-    'tsconfig.web-only.json': '{}',
-    'auto-imports.d.ts': declarations,
-    'package.json': manifest,
-  })
-  const verified = verifyMigration({ root })
-  expect(verified).toMatchObject({ status: 'manual-review', isolatedVerification: { status: 'skipped', commandSource: 'discovered', missingGates },
-    manualReview: expect.arrayContaining([expect.objectContaining({
-      code: 'verification-incomplete', message: expect.stringContaining(missingGates.join(', ')) })]),
-  })
-  expect(finalizeMigration({ root, apply: true })).toMatchObject({ status: 'blocked', applied: false,
-    blockers: [{ code: 'verification-incomplete', message: expect.stringContaining(missingGates.join(', ')) }],
-  })
-  expect(read(root, 'vite.config.js')).toBe(config)
-  expect(read(root, 'package.json')).toBe(manifest)
-  expect(read(root, 'auto-imports.d.ts')).toBe(declarations)
-  expect(verifyMigration({ root, verifyCommands: [pass], allowIncompleteVerification: true })).toMatchObject({
-    status: 'ready', isolatedVerification: { status: 'passed', commandSource: 'explicit', missingGates: ['typecheck', 'build'],
-      verificationWaiver: { missingGates: ['typecheck', 'build'] } },
-  })
-})
-
-test.each([true, false])('passes auto-discovered required verification gates with TypeScript = %s', useTypeScript => {
-  const extension = useTypeScript ? 'ts' : 'js'
-  const root = project({
-    [`vite.config.${extension}`]: auto + '\nexport default { plugins: [AutoImport()] }',
-    [`src/main.${extension}`]: 'export const ok = 1',
-    'auto-imports.d.ts': declarations,
-    'package.json': JSON.stringify({ scripts: { ...(useTypeScript && { typecheck: pass }), build: pass } }),
-  })
-  const coverage = { typecheck: useTypeScript, build: true, lint: false, test: false }
-  expect(discoverVerificationPlan(root).coverage).toEqual(coverage)
-  expect(verifyMigration({ root })).toMatchObject({ status: 'ready',
-    isolatedVerification: { status: 'passed', commandSource: 'discovered', coverage, missingGates: [] },
-  })
-  expect(finalizeMigration({ root, apply: true })).toMatchObject({ status: 'completed', applied: true })
 })
 
 test.each([true, false])('counts registrations in an imported bootstrap only when invoked (%s)', called => {
@@ -1033,83 +769,43 @@ test.each([true, false])('counts registrations in an imported bootstrap only whe
         app.mount('#app');
       }`,
   })
-  const result = finalizeMigration({ root, apply: true, verifyCommands: [syntheticGates] })
+  const result = finalizeMigration({ root, apply: true })
   if (called) {
-    expect(result).toMatchObject({ status: 'completed', applied: true, findingsSummary: { total: 0 }, isolatedVerification: { status: 'passed' } })
+    expect(result).toMatchObject({ status: 'completed', applied: true, findingsSummary: { total: 0 }, verification: { status: 'not-run' } })
   } else {
     expect(result).toMatchObject({ status: 'blocked', applied: false, findingsSummary: { components: 2, directives: 1 } })
     expect(exists(root, 'components.d.ts')).toBe(true)
   }
 })
 
-test.each(['pnpm-lock.yaml', 'package-lock.json', 'yarn.lock', 'bun.lockb'])('reports a parent workspace %s without leaving a stale manifest', name => {
+test.each([
+  ['pnpm-lock.yaml', 'pnpm', 'pnpm remove unplugin-auto-import'],
+  ['package-lock.json', 'npm', 'npm uninstall unplugin-auto-import'],
+  ['yarn.lock', 'yarn', 'yarn remove unplugin-auto-import'],
+  ['bun.lockb', 'bun', 'bun remove unplugin-auto-import'],
+])('detects workspace %s package manager and delegates dependency removal without mutating manifests or lockfiles', (lockName, pm, expectedCmd) => {
   const manifest = '{"devDependencies":{"unplugin-auto-import":"1"}}'
   const lock = 'workspace lock contents'
   const workspace = project({
     'pnpm-workspace.yaml': 'packages: [apps/*]',
-    [name]: lock,
+    [lockName]: lock,
     'apps/web/package.json': manifest,
   })
   const root = resolve(workspace, 'apps/web')
-  const issue = { code: 'lockfile-update-required', file: resolve(workspace, name) }
-  expect(planMigration({ root })).toMatchObject({ status: 'manual-review', manualReview: [issue] })
-  expect(finalizeMigration({ root, apply: true, verifyCommands: [syntheticGates] })).toMatchObject({
-    status: 'manual-review', applied: false, manualReview: [issue],
+  expect(detectPackageManager(root)).toBe(pm)
+  const plan = planMigration({ root })
+  expect(plan).toMatchObject({
+    status: 'manual-review',
+    plannedEdits: [],
+    dependencyRemovals: [{
+      plugin: 'unplugin-auto-import',
+      packageManager: pm,
+      command: expectedCmd,
+    }],
+    manualReview: [expect.objectContaining({ code: 'remove-dependencies', owner: 'agent' })],
   })
-  expect(read(workspace, name)).toBe(lock)
+  expect(read(workspace, lockName)).toBe(lock)
   expect(read(root, 'package.json')).toBe(manifest)
-})
-
-function pnpmProject() {
-  const manifest = JSON.stringify({ devDependencies: { 'unplugin-auto-import': 'link:./fixture-auto-import' } })
-  const root = project({
-    'package.json': manifest,
-    'fixture-auto-import/package.json': '{"name":"unplugin-auto-import","version":"1.0.0"}',
-  })
-  execFileSync('pnpm', ['install', '--lockfile-only', '--ignore-scripts', '--offline', '--lockfile-dir', root], { cwd: root, stdio: 'pipe' })
-  return { root, manifest, lock: read(root, 'pnpm-lock.yaml') }
-}
-
-test('refreshes and atomically applies a local pnpm lockfile with the manifest', { timeout: 120_000 }, () => {
-  const { root, manifest, lock } = pnpmProject()
-  expect(lock).toContain('unplugin-auto-import')
-  const lockfile = resolve(root, 'pnpm-lock.yaml')
-  for (const preview of [planMigration({ root }), finalizeMigration({ root, dryRun: true })]) {
-    const pending = preview.plannedEdits.find(edit => edit.file === lockfile)
-    expect(pending).toMatchObject({ pending: true })
-    expect(pending).not.toHaveProperty('after')
-    expect(read(root, 'pnpm-lock.yaml')).toBe(lock)
-  }
-  const verified = verifyMigration({ root, verifyCommands: [syntheticGates] })
-  expect(verified).toMatchObject({ status: 'ready', plannedEdits: expect.arrayContaining([expect.objectContaining({ file: resolve(root, 'pnpm-lock.yaml'), pending: false, diff: expect.stringContaining('unplugin-auto-import') })]) })
-  expect(read(root, 'pnpm-lock.yaml')).toBe(lock)
-  expect(read(root, 'package.json')).toBe(manifest)
-  const result = finalizeMigration({ root, apply: true, verifyCommands: [syntheticGates] })
-  expect(result).toMatchObject({ status: 'completed', applied: true, appliedEdits: [resolve(root, 'package.json'), resolve(root, 'pnpm-lock.yaml')] })
-  expect(read(root, 'pnpm-lock.yaml')).not.toContain('unplugin-auto-import')
-  expect(read(root, 'package.json')).not.toContain('unplugin-auto-import')
-  execFileSync('pnpm', ['install', '--frozen-lockfile', '--ignore-scripts', '--offline'], { cwd: root, stdio: 'pipe' })
-})
-
-test('preserves the manifest and pnpm lockfile when offline resolution fails', { timeout: 120_000 }, () => {
-  const { root, lock } = pnpmProject()
-  const manifest = '{"devDependencies":{"unplugin-auto-import":"link:./fixture-auto-import","explicit-imports-offline-missing-fixture":"1.2.3"}}'
-  writeFileSync(resolve(root, 'package.json'), manifest)
-  const result = finalizeMigration({ root, apply: true, verifyCommands: [syntheticGates] })
-  expect(result).toMatchObject({ status: 'manual-review', applied: false,
-    manualReview: [{ code: 'lockfile-update-required', file: resolve(root, 'pnpm-lock.yaml') }] })
-  expect(read(root, 'pnpm-lock.yaml')).toBe(lock)
-  expect(read(root, 'package.json')).toBe(manifest)
-})
-
-test('rolls back the manifest if the refreshed pnpm lockfile cannot be applied', { timeout: 120_000 }, () => {
-  const { root, manifest, lock } = pnpmProject()
-  fault.target = resolve(root, 'pnpm-lock.yaml')
-  expect(finalizeMigration({ root, apply: true, verifyCommands: [syntheticGates] })).toMatchObject({
-    status: 'blocked', applied: false, blockers: [{ code: 'apply-failed' }],
-  })
-  expect(read(root, 'package.json')).toBe(manifest)
-  expect(read(root, 'pnpm-lock.yaml')).toBe(lock)
 })
 
 test('holds the plugin for dynamic scan sources while allowing a static preset constant', () => {
@@ -1118,31 +814,11 @@ test('holds the plugin for dynamic scan sources while allowing a static preset c
     'vite.config.ts': config + "const imports = process.env.ROUTER ? [VueRouterAutoImports] : ['vue']; export default { plugins:[AutoImport({ imports })] }",
     'auto-imports.d.ts': declarations,
   })
-  const dynamic = finalizeMigration({ root, apply: true, verifyCommands: [syntheticGates] })
+  const dynamic = finalizeMigration({ root, apply: true })
   expect(dynamic).toMatchObject({ status: 'manual-review', applied: false, plannedRemovals: [] })
   expect(dynamic.unresolvedPlugins[0].usage.dynamicRisks).toContain('unknown-sources')
   writeFileSync(resolve(root, 'vite.config.ts'), config + "const imports = ['vue', VueRouterAutoImports] as const; export default { plugins:[AutoImport({ imports })] }")
-  expect(finalizeMigration({ root, apply: true, verifyCommands: [syntheticGates] })).toMatchObject({ status: 'completed', applied: true })
-})
-
-test('does not count a lint script as build or typecheck and accepts explicitly classified custom commands', () => {
-  const manifest = JSON.stringify({ scripts: { lintcheck: 'eslint .', 'custom-types': 'pnpm exec tsc --noEmit', 'custom-build': 'vite build' },
-    devDependencies: { 'unplugin-auto-import': '1' } })
-  const root = project({ 'package.json': manifest, 'src/main.ts': 'export {}' })
-  const options = { root, verifyCommands: ['pnpm run lintcheck'] }
-  expect(verifyMigration(options)).toMatchObject({
-    status: 'manual-review', manualReview: [{ code: 'verification-incomplete' }],
-    isolatedVerification: { missingGates: ['typecheck', 'build'], coverage: { lint: true, typecheck: false, build: false } },
-  })
-  expect(finalizeMigration({ ...options, apply: true })).toMatchObject({
-    status: 'blocked', applied: false, blockers: [{ code: 'verification-incomplete' }],
-  })
-  expect(read(root, 'package.json')).toBe(manifest)
-  const verified = verifyMigration({ root, verifyCommands: ['pnpm custom-types'] })
-  expect(verified.isolatedVerification).toMatchObject({ missingGates: ['build'], coverage: { typecheck: true } })
-  expect(finalizeMigration({ root, apply: true, verifyCommands: [
-    { command: pass, gates: ['build'] }, { command: pass, gates: ['typecheck'] },
-  ] })).toMatchObject({ status: 'completed', applied: true })
+  expect(finalizeMigration({ root, apply: true })).toMatchObject({ status: 'completed', applied: true })
 })
 
 test('checks unresolved template usages even when all legacy infrastructure is already gone', () => {
@@ -1177,7 +853,7 @@ test('exposes test scope, preflight risks, and completion state without changing
     completeness: { status: 'completed', reasons: [] } })
 })
 
-test('marks previews as pending and only an applied migration as completed', () => {
+test('marks previews as pending and distinguishes infrastructure cleanup from real project verification', () => {
   const root = project({
     'vite.config.ts': auto + '\nexport default { plugins: [AutoImport()] }',
     'auto-imports.d.ts': declarations,
@@ -1185,14 +861,32 @@ test('marks previews as pending and only an applied migration as completed', () 
     'package.json': '{"devDependencies":{"unplugin-auto-import":"1"}}',
   })
   expect(planMigration({ root })).toMatchObject({
-    status: 'ready', completeness: { status: 'incomplete', reasons: ['pending-changes'] },
+    status: 'ready',
+    completeness: { status: 'incomplete', reasons: ['pending-changes'] },
+    stages: { staticMigration: 'completed', infrastructureCleanup: 'incomplete', projectVerification: 'not-run' },
   })
-  expect(finalizeMigration({ root, dryRun: true, verifyCommands: [syntheticGates] })).toMatchObject({
-    status: 'ready', completeness: { status: 'incomplete', reasons: ['pending-changes'] },
+  expect(finalizeMigration({ root, dryRun: true })).toMatchObject({
+    status: 'ready',
+    completeness: { status: 'incomplete', reasons: ['pending-changes'] },
+    stages: { staticMigration: 'completed', infrastructureCleanup: 'incomplete', projectVerification: 'not-run' },
   })
   expect(read(root, 'vite.config.ts')).toContain('AutoImport()')
-  expect(finalizeMigration({ root, apply: true, verifyCommands: [syntheticGates] })).toMatchObject({
-    status: 'completed', applied: true, completeness: { status: 'completed', reasons: [] },
+  // Applying config/file cleanup still leaves native dependency removal pending
+  expect(finalizeMigration({ root, apply: true })).toMatchObject({
+    status: 'completed',
+    applied: true,
+    completeness: { status: 'incomplete', pending: 1, reasons: ['pending-changes'] },
+    stages: { staticMigration: 'completed', infrastructureCleanup: 'incomplete', projectVerification: 'not-run' },
+    verification: { status: 'not-run' },
+  })
+  // After removing the dependency via native package manager, infrastructure cleanup completes while projectVerification remains not-run
+  writeFileSync(resolve(root, 'package.json'), '{"devDependencies":{}}\n')
+  expect(planMigration({ root })).toMatchObject({
+    status: 'already-clean',
+    completeness: { status: 'completed', pending: 0, reasons: [] },
+    stages: { staticMigration: 'unverified', infrastructureCleanup: 'completed', projectVerification: 'not-run' },
+    staticDetection: { imports: 'unavailable-no-registry' },
+    verification: { status: 'not-run' },
   })
 })
 
@@ -1242,24 +936,6 @@ test('publishes owner, reason and nextStep on blockers and manual review items',
   }))
 })
 
-test('reports actionable verification blockers', () => {
-  const root = project({
-    'vite.config.ts': auto + '\nexport default { plugins: [AutoImport()] }',
-    'auto-imports.d.ts': declarations,
-    'src/main.ts': 'export const value = 1',
-    'package.json': '{"type":"module","scripts":{"lintcheck":"eslint ."},"devDependencies":{"unplugin-auto-import":"1"}}',
-  })
-  const verified = verifyMigration({ root })
-  expect(verified.manualReview).toContainEqual(expect.objectContaining({
-    code: 'verification-incomplete', owner: 'developer', reason: expect.any(String),
-    nextStep: expect.stringContaining('verification commands'),
-  }))
-  const blocked = finalizeMigration({ root, apply: true })
-  expect(blocked.blockers).toContainEqual(expect.objectContaining({
-    code: 'verification-incomplete', owner: 'developer', nextStep: expect.stringContaining('typecheck'),
-  }))
-})
-
 test('applies safe cleanup and reports a partial apply when a consuming script keeps a generated file', () => {
   const root = project({
     'vite.config.ts': auto + '\nexport default { plugins: [AutoImport()] }',
@@ -1271,11 +947,11 @@ test('applies safe cleanup and reports a partial apply when a consuming script k
       devDependencies: { 'unplugin-auto-import': '1' },
     }),
   })
-  const result = finalizeMigration({ root, apply: true, verifyCommands: [syntheticGates] })
+  const result = finalizeMigration({ root, apply: true })
   expect(result).toMatchObject({
     applied: true, applyState: 'partial', status: 'manual-review',
     completeness: { status: 'incomplete', reasons: expect.arrayContaining(['manual']) },
-    isolatedVerification: { status: 'passed' },
+    verification: { status: 'not-run' },
   })
   expect(exists(root, 'auto-imports.d.ts')).toBe(true)
   expect(result.manualReview).toEqual(expect.arrayContaining([
@@ -1283,7 +959,8 @@ test('applies safe cleanup and reports a partial apply when a consuming script k
     expect.objectContaining({ code: 'unhandled-consumer', file: resolve(root, 'auto-imports.d.ts'), owner: 'agent' }),
   ]))
   expect(read(root, 'vite.config.ts')).not.toContain('AutoImport')
-  expect(read(root, 'package.json')).not.toContain('unplugin-auto-import')
+  expect(read(root, 'package.json')).toContain('unplugin-auto-import')
+  expect(result.dependencyRemovals).toMatchObject([{ plugin: 'unplugin-auto-import' }])
 })
 
 test('keeps a generated file referenced by .oxlintrc.json overrides', () => {
@@ -1294,7 +971,7 @@ test('keeps a generated file referenced by .oxlintrc.json overrides', () => {
     '.oxlintrc.json': '{"overrides":[{"files":["auto-imports.d.ts"],"rules":{}}]}',
     'package.json': '{"type":"module","devDependencies":{"unplugin-auto-import":"1"}}',
   })
-  const result = finalizeMigration({ root, apply: true, verifyCommands: [syntheticGates] })
+  const result = finalizeMigration({ root, apply: true })
   expect(result).toMatchObject({ applied: true, applyState: 'partial', status: 'manual-review' })
   expect(exists(root, 'auto-imports.d.ts')).toBe(true)
   expect(result.manualReview).toEqual(expect.arrayContaining([
@@ -1355,31 +1032,46 @@ test('distinguishes capability-level exit from project-wide Target 2 exit via pr
     'src/main.ts': 'export const value = 1',
   })
   const partial = finalizeMigration({
-    root, capabilities: ['script-imports'], apply: true, verifyCommands: [syntheticGates],
+    root, capabilities: ['script-imports'], apply: true,
   })
   expect(partial).toMatchObject({
     status: 'completed',
     applied: true,
     applyState: 'complete',
-    completeness: { status: 'incomplete', scopeStatus: 'completed', reasons: ['incomplete-scope'] },
+    completeness: { status: 'incomplete', reasons: expect.arrayContaining(['incomplete-scope', 'pending-changes']) },
     projectExit: {
       status: 'incomplete',
-      remainingCapabilities: ['template-components', 'template-directives', 'generated-type-declarations'],
-      remainingPlugins: ['unplugin-vue-components'],
+      remainingCapabilities: ['script-imports', 'template-components', 'template-directives', 'generated-type-declarations'],
+      remainingPlugins: ['unplugin-auto-import', 'unplugin-vue-components'],
     },
   })
 
-  const full = finalizeMigration({ root, apply: true, verifyCommands: [syntheticGates] })
+  const full = finalizeMigration({ root, apply: true })
   expect(full).toMatchObject({
     status: 'completed',
     applied: true,
     applyState: 'complete',
+    dependencyRemovals: [
+      expect.objectContaining({ plugin: 'unplugin-auto-import' }),
+      expect.objectContaining({ plugin: 'unplugin-vue-components' }),
+    ],
+    projectExit: {
+      status: 'incomplete',
+      remainingCapabilities: ['script-imports', 'template-components', 'template-directives'],
+      remainingPlugins: ['unplugin-auto-import', 'unplugin-vue-components'],
+    },
+  })
+
+  writeFileSync(resolve(root, 'package.json'), '{"type":"module","devDependencies":{}}\n')
+  const done = planMigration({ root })
+  expect(done).toMatchObject({
+    status: 'already-clean',
     completeness: { status: 'completed', scopeStatus: 'completed', reasons: [] },
     projectExit: { status: 'completed', remainingCapabilities: [], remainingPlugins: [] },
   })
 })
 
-test('attaches file and files to lifecycle blockers across registry, findings, scan, and verification gates', () => {
+test('attaches file and files to lifecycle blockers across registry, findings, and scan gates', () => {
   const missingRegRoot = project({
     'vite.config.ts': auto + '\nexport default { plugins: [AutoImport()] }',
     'src/main.ts': 'export const value = 1',
@@ -1412,25 +1104,6 @@ test('attaches file and files to lifecycle blockers across registry, findings, s
     file: resolve(brokenRoot, 'src/broken.ts'),
     files: [resolve(brokenRoot, 'src/broken.ts')],
   }))
-
-  const verifyRoot = project({
-    'vite.config.ts': auto + '\nexport default { plugins: [AutoImport()] }',
-    'auto-imports.d.ts': declarations,
-    'src/main.ts': 'export const value = 1',
-    'package.json': '{"type":"module","scripts":{"lint":"eslint ."},"devDependencies":{"unplugin-auto-import":"1"}}',
-  })
-  expect(finalizeMigration({ root: verifyRoot, apply: true }).blockers).toContainEqual(expect.objectContaining({
-    code: 'verification-incomplete',
-    file: resolve(verifyRoot, 'package.json'),
-    files: [resolve(verifyRoot, 'package.json')],
-  }))
-  const failCommand = `${JSON.stringify(process.execPath)} -e "process.exit(1)"`
-  expect(finalizeMigration({ root: verifyRoot, apply: true, verifyCommands: [{ command: failCommand, gates: ['build', 'typecheck'] }] }).blockers)
-    .toContainEqual(expect.objectContaining({
-      code: 'verification-failed',
-      file: resolve(verifyRoot, 'package.json'),
-      files: [resolve(verifyRoot, 'package.json')],
-    }))
 })
 
 test('isolates Vitest-only registries from app registry and blocks when either side is missing', () => {
@@ -1496,7 +1169,7 @@ test('excludes retained guard plugin from projectExit.remainingPlugins and repor
   expect(partialPlan.projectExit.remainingPlugins).not.toContain('vite-vue-explicit-imports')
 })
 
-test('reports unapplied planned edits and deletions as completeness.pending until apply succeeds', () => {
+test('reports unapplied planned edits, deletions, and dependency removals as completeness.pending until resolved', () => {
   const readyRoot = project({
     'vite.config.ts': auto + '\nexport default { plugins: [AutoImport()] }',
     'auto-imports.d.ts': declarations,
@@ -1505,7 +1178,9 @@ test('reports unapplied planned edits and deletions as completeness.pending unti
   })
   const readyPlan = planMigration({ root: readyRoot })
   expect(readyPlan.status).toBe('ready')
-  expect(readyPlan.completeness.pending).toBe(readyPlan.plannedEdits.length + readyPlan.plannedDeletions.length)
+  expect(readyPlan.completeness.pending).toBe(
+    readyPlan.plannedEdits.length + readyPlan.plannedDeletions.length + readyPlan.dependencyRemovals.length,
+  )
 
   const partialRoot = project({
     'vite.config.ts': auto + '\nexport default { plugins: [AutoImport()] }',
@@ -1520,25 +1195,26 @@ test('reports unapplied planned edits and deletions as completeness.pending unti
   const reviewPlan = planMigration({ root: partialRoot })
   expect(reviewPlan.status).toBe('manual-review')
   expect(reviewPlan.plannedEdits.length).toBeGreaterThan(0)
-  expect(reviewPlan.completeness.pending).toBe(reviewPlan.plannedEdits.length + reviewPlan.plannedDeletions.length)
+  expect(reviewPlan.completeness.pending).toBe(
+    reviewPlan.plannedEdits.length + reviewPlan.plannedDeletions.length + reviewPlan.dependencyRemovals.length,
+  )
   expect(reviewPlan.completeness.reasons).toEqual(expect.arrayContaining(['manual', 'pending-changes']))
 
-  const applied = finalizeMigration({ root: partialRoot, apply: true, verifyCommands: [syntheticGates] })
+  const applied = finalizeMigration({ root: partialRoot, apply: true })
   expect(applied).toMatchObject({
     applied: true,
     applyState: 'partial',
     status: 'manual-review',
-    completeness: { status: 'incomplete', pending: 0 },
+    completeness: { status: 'incomplete', pending: 1 },
   })
   expect(applied.completeness.reasons).toContain('manual')
-  expect(applied.completeness.reasons).not.toContain('pending-changes')
+  expect(applied.completeness.reasons).toContain('pending-changes')
 })
 
-test('blocks lifecycle plan, verify, and finalize on out-of-scope entries until srcDirs covers them', () => {
+test('blocks lifecycle plan and finalize on out-of-scope entries until srcDirs covers them', () => {
   const root = project({
     'vite.config.ts': auto + '\nexport default { plugins: [AutoImport()] }',
     'auto-imports.d.ts': declarations,
-    'package.json': '{"type":"module","devDependencies":{"unplugin-auto-import":"1"}}',
     'index.html': '<script type="module" src="/app/main.ts"></script>\n',
     'src/main.ts': 'export const ok = 1\n',
     'app/main.ts': 'export const appCount = ref(0)\n',
@@ -1556,11 +1232,7 @@ test('blocks lifecycle plan, verify, and finalize on out-of-scope entries until 
     files: [resolve(root, 'app/main.ts')],
   }))
 
-  const blockedVerify = verifyMigration({ root, verifyCommands: [syntheticGates] })
-  expect(blockedVerify.status).toBe('blocked')
-  expect(blockedVerify.isolatedVerification.status).toBe('skipped')
-
-  const blockedFinalize = finalizeMigration({ root, apply: true, verifyCommands: [syntheticGates] })
+  const blockedFinalize = finalizeMigration({ root, apply: true })
   expect(blockedFinalize).toMatchObject({
     status: 'blocked',
     applied: false,
@@ -1583,7 +1255,7 @@ test('blocks lifecycle plan, verify, and finalize on out-of-scope entries until 
     completeness: { outOfScopeEntries: 0 },
   })
 
-  const applied = finalizeMigration({ root, srcDirs: ['src', 'app'], apply: true, verifyCommands: [syntheticGates] })
+  const applied = finalizeMigration({ root, srcDirs: ['src', 'app'], apply: true })
   expect(applied).toMatchObject({
     status: 'completed',
     applied: true,

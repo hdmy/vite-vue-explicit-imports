@@ -6,10 +6,20 @@ type FunctionNode = ArrowFunctionExpression | AstFunction
 type Call = Extract<Node, { type: 'CallExpression' }>
 type Execution = Call | Extract<Node, { type: 'ReturnStatement' }>
 
+export interface RegisteredDirectiveSource {
+  from?: string
+  exportName?: string
+  filePath?: string
+  local?: boolean
+  registeredIn: string
+}
+
 export interface AppRegistrations {
   components: Set<string>
   directives: Set<string>
+  directiveSources: Map<string, RegisteredDirectiveSource>
   root?: string
+  entryFiles: readonly string[]
   entryModules: ReadonlySet<string>
 }
 type App = AppRegistrations & { kind: 'app'; ssr: boolean }
@@ -207,7 +217,16 @@ export function collectGlobalRegistrations(programs: Map<string, Program>, entri
         const component = args[0]
         const root = typeof component === 'object' && component.kind === 'component' ? component.file
           : typeof component === 'object' && component.kind === 'helper' && component.frame.file !== frame.file ? component.frame.file : undefined
-        const app: App = { kind: 'app', root, ssr: callee === 'create-ssr-app', components: new Set(), directives: new Set(), entryModules }
+        const app: App = {
+          kind: 'app',
+          root,
+          ssr: callee === 'create-ssr-app',
+          components: new Set(),
+          directives: new Set(),
+          directiveSources: new Map(),
+          entryFiles: roots,
+          entryModules,
+        }
         ssrProbe?.add(app)
         return app
       }
@@ -219,6 +238,8 @@ export function collectGlobalRegistrations(programs: Map<string, Program>, entri
           const method = node.callee.property.name
           if (ssrProbe && !ssrProbe.has(app)) return
           if (method === 'mount' && args.length && allowMount) mounted.add(app)
+          // Registrations after the first mount/render are not guaranteed to cover initial template mounting.
+          if (mounted.has(app)) return app
           if (method === 'use') {
             if (args[0] === 'router') {
               app.components.add('RouterLink')
@@ -230,7 +251,36 @@ export function collectGlobalRegistrations(programs: Map<string, Program>, entri
             const name = stringValue(node.arguments[0])?.trim()
             if (name) {
               if (method === 'component') app.components.add(toPascal(name))
-              else app.directives.add(toKebab(toPascal(name.replace(/^v-/, ''))))
+              else {
+                const directiveName = toKebab(toPascal(name.replace(/^v-/, '')))
+                app.directives.add(directiveName)
+                let expr: Node = node.arguments[1]
+                while (expr.type === 'ParenthesizedExpression' || expr.type === 'TSAsExpression'
+                  || expr.type === 'TSSatisfiesExpression' || expr.type === 'TSNonNullExpression') {
+                  expr = expr.expression
+                }
+                const module = modules.get(frame.file)
+                const binding = expr.type === 'Identifier' ? module?.references.get(expr) : undefined
+                if (binding instanceof ScopeTrackerImport) {
+                  const source = stringValue(binding.importNode.source)
+                  const spec = binding.node
+                  const exportName = spec.type === 'ImportSpecifier'
+                    ? (spec.imported.type === 'Identifier' ? spec.imported.name : spec.imported.value)
+                    : spec.type === 'ImportDefaultSpecifier' ? 'default' : '*'
+                  app.directiveSources.set(directiveName, {
+                    from: source,
+                    exportName,
+                    filePath: source ? resolveImport(frame.file, source) : undefined,
+                    registeredIn: frame.file,
+                  })
+                } else {
+                  app.directiveSources.set(directiveName, {
+                    local: true,
+                    filePath: frame.file,
+                    registeredIn: frame.file,
+                  })
+                }
+              }
             }
             return app
           }

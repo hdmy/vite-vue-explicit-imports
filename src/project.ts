@@ -441,8 +441,13 @@ export class Project {
   private cachedApps?: ReturnType<typeof collectGlobalRegistrations>
   private readonly reachableFromRoot = new Map<string, Set<string>>()
 
-  private appRegistrations() {
-    if (this.cachedApps) return this.cachedApps
+  invalidateEntryCache(): void {
+    this.cachedApps = undefined
+    this.reachableFromRoot.clear()
+    this.cachedStylePackages = undefined
+  }
+
+  private computeAppRegistrations(overrides?: ReadonlyMap<string, string>) {
     const programs = new Map<string, Program>()
     const dependencies = new Map<string, string[]>()
     const resolveImport = (from: string, specifier: string) => {
@@ -461,7 +466,7 @@ export class Project {
       const links: string[] = []
       dependencies.set(file, links)
       let source: string
-      try { source = readFileSync(file, 'utf8') } catch { return }
+      try { source = overrides?.get(file) ?? readFileSync(file, 'utf8') } catch { return }
       function collect(program: Program, target: (path: string) => void) {
         for (const statement of program.body) {
           const specifier = sourceOf(statement)
@@ -492,19 +497,47 @@ export class Project {
       links.forEach(visit)
     }
     entries.flat().forEach(visit)
-    this.cachedApps = collectGlobalRegistrations(programs, entries, dependencies, resolveImport)
-    for (const app of this.cachedApps) {
-      if (!app.root || this.reachableFromRoot.has(app.root)) continue
+    const apps = collectGlobalRegistrations(programs, entries, dependencies, resolveImport)
+    const reachableMap = new Map<string, Set<string>>()
+    for (const app of apps) {
+      if (!app.root || reachableMap.has(app.root)) continue
       const reachable = new Set([app.root])
       for (const file of reachable) for (const imported of dependencies.get(file) ?? []) reachable.add(imported)
-      this.reachableFromRoot.set(app.root, reachable)
+      reachableMap.set(app.root, reachable)
     }
-    return this.cachedApps
+    return { apps, reachableMap }
   }
 
-  globalRegistrations(file?: string): { components: Set<string>; directives: Set<string> } {
-    const apps = this.appRegistrations()
-    const local = file ? apps.filter(app => (app.root ? this.reachableFromRoot.get(app.root) : app.entryModules)?.has(file)) : []
+  private readonly overrideAppsCache = new WeakMap<
+    ReadonlyMap<string, string>,
+    { apps: ReturnType<typeof collectGlobalRegistrations>; reachableMap: Map<string, Set<string>> }
+  >()
+
+  private appRegistrations(overrides?: ReadonlyMap<string, string>) {
+    if (overrides?.size) {
+      let cached = this.overrideAppsCache.get(overrides)
+      if (!cached) {
+        cached = this.computeAppRegistrations(overrides)
+        this.overrideAppsCache.set(overrides, cached)
+      }
+      return cached
+    }
+    if (!this.cachedApps) {
+      const computed = this.computeAppRegistrations()
+      this.cachedApps = computed.apps
+      this.reachableFromRoot.clear()
+      for (const [key, value] of computed.reachableMap) this.reachableFromRoot.set(key, value)
+    }
+    return { apps: this.cachedApps, reachableMap: this.reachableFromRoot }
+  }
+
+  registeredApps(overrides?: ReadonlyMap<string, string>): ReturnType<typeof collectGlobalRegistrations> {
+    return this.appRegistrations(overrides).apps
+  }
+
+  globalRegistrations(file?: string, overrides?: ReadonlyMap<string, string>): { components: Set<string>; directives: Set<string> } {
+    const { apps, reachableMap } = this.appRegistrations(overrides)
+    const local = file ? apps.filter(app => (app.root ? reachableMap.get(app.root) : app.entryModules)?.has(file)) : []
     const relevant = local.length === 1 ? local : apps
     const intersection = (kind: 'components' | 'directives') => new Set([...(relevant[0]?.[kind] ?? [])]
       .filter(name => relevant.every(app => app[kind].has(name))))

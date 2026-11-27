@@ -9,7 +9,6 @@ import {
   migrate,
   openSession,
   planMigration,
-  verifyMigration,
 } from '../src/index'
 
 // The fixture-level verification scripts below (`node -e "process.exit(0)"`, temporary file
@@ -273,36 +272,41 @@ describe('real-project-shaped acceptance matrix (fixture-level verification is s
       importsDts: 'src/web.auto-imports.d.ts',
       componentsDts: 'src/web.components.d.ts',
     })
-    const migration = migrate(session)
+    const migration = migrate(session, { globalDirectives: ['loading'] })
     expect(migration.status).toBe('complete')
     expect(migration.manual).toEqual([])
     expect(migration.fixed.length).toBeGreaterThanOrEqual(8)
 
-    // 403.vue: template-only SFC gets <script setup lang="ts"> with ElResult, ElLoadingDirective, EmptyState
+    // Opted-in v-loading is safely registered globally in src/main.ts + src/global-directives.d.ts instead of duplicated per file
+    const main = readFileSync(resolve(root, 'src/main.ts'), 'utf8')
+    expect(main).toContain("import { ElLoadingDirective } from 'element-plus'")
+    expect(main).toContain("app.directive('loading', ElLoadingDirective)")
+    const globalDts = readFileSync(resolve(root, 'src/global-directives.d.ts'), 'utf8')
+    expect(globalDts).toContain('vLoading')
+
+    // 403.vue: template-only SFC gets <script setup lang="ts"> with ElResult, EmptyState (v-loading covered globally)
     const page403 = readFileSync(resolve(root, 'src/pages/403.vue'), 'utf8')
     expect(page403).toContain('<script setup lang="ts">')
     expect(page403).toContain('ElResult')
-    expect(page403).toContain('ElLoadingDirective as vLoading')
+    expect(page403).not.toContain('ElLoadingDirective as vLoading')
     expect(page403).toContain('EmptyState')
 
-    // user-groups.vue: Vue composables + ElButton + vLoading + EmptyState
+    // user-groups.vue: Vue composables + ElButton + EmptyState (v-loading covered globally)
     const userGroups = readFileSync(resolve(root, 'src/pages/user-groups.vue'), 'utf8')
     expect(userGroups).toMatch(/import \{ (?:ref, computed|computed, ref) \} from ['"]vue['"]/)
     expect(userGroups).toContain('ElButton')
-    expect(userGroups).toContain('ElLoadingDirective as vLoading')
+    expect(userGroups).not.toContain('ElLoadingDirective as vLoading')
     expect(userGroups).toContain('EmptyState')
 
-    // ImageEditorOverlay.vue: Options API registers both components and directives; ignores self-recursion & RouterView
+    // ImageEditorOverlay.vue: Options API registers components; ignores self-recursion, RouterView, and global v-loading
     const overlay = readFileSync(resolve(root, 'src/components/ImageEditorOverlay.vue'), 'utf8')
     expect(overlay).toContain('ElDialog')
     expect(overlay).toContain('OverlayToolbar')
-    expect(overlay).toContain('ElLoadingDirective as vLoading')
     expect(overlay).toContain('components: {')
-    expect(overlay).toContain('directives: {')
-    expect(overlay).toContain('loading: vLoading')
+    expect(overlay).not.toContain('ElLoadingDirective as vLoading')
     expect(overlay.split('</script>')[0]).not.toContain('RouterView')
 
-    // Re-checking after migration yields 0 findings
+    // Re-checking after migration yields 0 findings without ignoreDirectives
     const recheck = check(await openSession({
       root,
       importsDts: 'src/web.auto-imports.d.ts',
@@ -355,7 +359,7 @@ describe('real-project-shaped acceptance matrix (fixture-level verification is s
     expect(migrated.status).toBe('complete')
     expect(migrated.manual).toEqual([])
 
-    // Step 2: plan migration and verify plugin accounting invariant
+    // Step 2: plan migration and verify plugin accounting invariant + stages
     const plan = planMigration({ root })
     expect(plan.status).toBe('ready')
     expect(plan.detectedPlugins).toHaveLength(3)
@@ -365,25 +369,27 @@ describe('real-project-shaped acceptance matrix (fixture-level verification is s
     expect(plan.detectedPlugins.length).toBe(
       plan.plannedRemovals.length + plan.retainedPlugins.length + plan.unresolvedPlugins.length,
     )
-
-    // Step 3: verify uses auto-discovered package.json scripts without explicit --verify-cmd
-    const verified = verifyMigration({ root })
-    expect(verified.status).toBe('ready')
-    expect(verified.isolatedVerification).toMatchObject({
-      status: 'passed',
-      commandSource: 'discovered',
-      commands: [
-        { command: 'npm run typecheck', passed: true },
-        { command: 'npm run lintcheck', passed: true },
-        { command: 'npm run test:unit', passed: true },
-        { command: 'npm run build:web', passed: true },
-      ],
+    expect(plan.stages).toEqual({
+      staticMigration: 'completed',
+      infrastructureCleanup: 'incomplete',
+      projectVerification: 'not-run',
     })
+    expect(plan.verification.status).toBe('not-run')
+    expect(plan.dependencyRemovals.map(d => d.plugin).sort()).toEqual([
+      'unplugin-auto-import',
+      'unplugin-vue-components',
+    ])
 
-    // Step 4: finalize --apply executes cleanly and returns status: 'completed'
+    // Step 3: finalize --apply executes safe config edits and generated file deletions without editing package.json
     const applied = finalizeMigration({ root, apply: true })
     expect(applied.status).toBe('completed')
     expect(applied.applied).toBe(true)
+    expect(applied.verification.status).toBe('not-run')
+    expect(applied.stages).toEqual({
+      staticMigration: 'completed',
+      infrastructureCleanup: 'incomplete',
+      projectVerification: 'not-run',
+    })
 
     // Functional vite.web.config.mts preserves Vue, VueRouter, VueI18nPlugin, UnoCSS
     const viteConfig = readFileSync(resolve(root, 'vite.web.config.mts'), 'utf8')
@@ -400,7 +406,7 @@ describe('real-project-shaped acceptance matrix (fixture-level verification is s
     expect(vitestConfig).not.toContain('AutoImport')
     expect(vitestConfig).toContain('jsdom')
 
-    // tsconfig.web.json, eslint.config.mts, package.json, and generated files are all cleaned
+    // tsconfig.web.json, eslint.config.mts, and generated files are all cleaned; package.json awaits package manager
     const tsconfigWeb = readFileSync(resolve(root, 'tsconfig.web.json'), 'utf8')
     expect(tsconfigWeb).not.toContain('web.auto-imports.d.ts')
     expect(tsconfigWeb).not.toContain('web.components.d.ts')
@@ -408,23 +414,46 @@ describe('real-project-shaped acceptance matrix (fixture-level verification is s
     const eslintConfig = readFileSync(resolve(root, 'eslint.config.mts'), 'utf8')
     expect(eslintConfig).not.toContain('.eslintrc-auto-import.json')
     expect(eslintConfig).toContain('no-console')
-    const pkg = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8'))
-    expect(pkg.devDependencies['unplugin-auto-import']).toBeUndefined()
-    expect(pkg.devDependencies['unplugin-vue-components']).toBeUndefined()
-    expect(pkg.devDependencies['unplugin-vue-router']).toBeDefined()
-    expect(pkg.devDependencies.unocss).toBeDefined()
     expect(existsSync(resolve(root, 'src/web.auto-imports.d.ts'))).toBe(false)
     expect(existsSync(resolve(root, 'src/web.components.d.ts'))).toBe(false)
     expect(existsSync(resolve(root, 'src/test.auto-imports.d.ts'))).toBe(false)
     expect(existsSync(resolve(root, '.eslintrc-auto-import.json'))).toBe(false)
 
-    // Step 5: idempotency — re-running plan, verify, and finalize yields already-clean and 0 findings
+    // Before package manager uninstall, plan reports remove-dependencies manual review (not already-clean)
+    const awaitingDeps = planMigration({ root })
+    expect(awaitingDeps.status).toBe('manual-review')
+    expect(awaitingDeps.manualReview).toContainEqual(expect.objectContaining({ code: 'remove-dependencies', owner: 'agent' }))
+    expect(awaitingDeps.stages.infrastructureCleanup).toBe('incomplete')
+
+    // Step 4: simulate Agent running the native package manager removal command
+    const pkg = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8'))
+    expect(pkg.devDependencies['unplugin-auto-import']).toBeDefined()
+    expect(pkg.devDependencies['unplugin-vue-components']).toBeDefined()
+    delete pkg.devDependencies['unplugin-auto-import']
+    delete pkg.devDependencies['unplugin-vue-components']
+    writeFileSync(resolve(root, 'package.json'), JSON.stringify(pkg, null, 2))
+    expect(pkg.devDependencies['unplugin-vue-router']).toBeDefined()
+    expect(pkg.devDependencies.unocss).toBeDefined()
+
+    // Step 5: idempotency — re-running plan and finalize yields already-clean with verification still not-run
     const rePlan = planMigration({ root })
     expect(rePlan.status).toBe('already-clean')
     expect(rePlan.findingsSummary.total).toBe(0)
     expect(rePlan.plannedEdits).toEqual([])
     expect(rePlan.plannedDeletions).toEqual([])
+    expect(rePlan.dependencyRemovals).toEqual([])
     expect(rePlan.detectedPlugins).toEqual([])
+    expect(rePlan.stages).toEqual({
+      staticMigration: 'unverified',
+      infrastructureCleanup: 'completed',
+      projectVerification: 'not-run',
+    })
+    expect(rePlan.staticDetection).toEqual({
+      imports: 'unavailable-no-registry',
+      components: 'registry-free',
+      directives: 'registry-free',
+    })
+    expect(rePlan.verification.status).toBe('not-run')
 
     const reFinalize = finalizeMigration({ root, apply: true })
     expect(reFinalize.status).toBe('already-clean')
@@ -439,7 +468,7 @@ describe('real-project-shaped acceptance matrix (fixture-level verification is s
     expect(postCheck).toMatchObject({ status: 'complete', summary: { total: 0 } })
   })
 
-  test('10b. keeps original workspace completely untouched when an auto-discovered verification command fails', async () => {
+  test('10b. never executes user scripts or modifies package.json during plan/finalize and keeps verification not-run', async () => {
     const root = createAppFixture()
     const session = await openSession({
       root,
@@ -448,19 +477,22 @@ describe('real-project-shaped acceptance matrix (fixture-level verification is s
     })
     migrate(session)
 
-    // Make build:web fail
+    // Even if build:web would fail when run, finalize only performs deterministic cleanup and marks verification not-run
     const pkg = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8'))
-    pkg.scripts['build:web'] = 'node -e "console.error(\'build broken\'); process.exit(1)"'
-    writeFileSync(resolve(root, 'package.json'), JSON.stringify(pkg, null, 2))
-    const viteBefore = readFileSync(resolve(root, 'vite.web.config.mts'), 'utf8')
+    pkg.scripts['build:web'] = 'node -e "process.exit(1)"'
+    const pkgRaw = JSON.stringify(pkg, null, 2)
+    writeFileSync(resolve(root, 'package.json'), pkgRaw)
 
     const result = finalizeMigration({ root, apply: true })
-    expect(result.status).toBe('blocked')
-    expect(result.applied).toBe(false)
-    expect(result.isolatedVerification).toMatchObject({ status: 'failed', commandSource: 'discovered' })
-    expect(readFileSync(resolve(root, 'vite.web.config.mts'), 'utf8')).toBe(viteBefore)
-    expect(existsSync(resolve(root, 'src/web.auto-imports.d.ts'))).toBe(true)
-    expect(existsSync(resolve(root, 'src/web.components.d.ts'))).toBe(true)
+    expect(result.status).toBe('completed')
+    expect(result.applied).toBe(true)
+    expect(result.verification).toMatchObject({ status: 'not-run' })
+    expect(result.stages).toEqual({
+      staticMigration: 'completed',
+      infrastructureCleanup: 'incomplete',
+      projectVerification: 'not-run',
+    })
+    expect(readFileSync(resolve(root, 'package.json'), 'utf8')).toBe(pkgRaw)
   })
 
   test('11. blocks check, migrate, and finalize with failed scan status on template-compile-error', async () => {
@@ -665,26 +697,33 @@ test('builds, typechecks and renders real Vue after resolver and registry cleanu
   expect(app).toContain('ElLoadingDirective as vLoading')
   expect(app).toContain('<TresCanvas><TresMesh/><primitive/></TresCanvas>')
   expect(app.split('</script>')[0]).not.toContain('TresMesh')
-  expect(planMigration({ root })).toMatchObject({ status: 'ready', findingsSummary: { total: 0 } })
-  const verified = verifyMigration({ root })
-  expect(verified.status, JSON.stringify(verified.isolatedVerification)).toBe('ready')
-  expect(verified.isolatedVerification.status).toBe('passed')
+  const isCustomElement = session.project.options.isCustomElement
+  expect(planMigration({ root, isCustomElement })).toMatchObject({ status: 'ready', findingsSummary: { total: 0 } })
 
-  const applied = finalizeMigration({ root, apply: true })
+  const applied = finalizeMigration({ root, isCustomElement, apply: true })
   if (applied.status !== 'completed') {
     throw new Error(JSON.stringify({ status: applied.status, diagnostics: applied.diagnostics, blockers: applied.blockers,
-      manualReview: applied.manualReview, verification: applied.isolatedVerification }))
+      manualReview: applied.manualReview, verification: applied.verification }))
   }
-  expect(applied).toMatchObject({ applied: true, isolatedVerification: {
-    status: 'passed', commandSource: 'discovered', commands: [
-      { command: 'npm run typecheck', passed: true },
-      { command: 'npm run build', passed: true, stdout: expect.stringContaining('SSR verified:') },
-    ],
-  } })
+  expect(applied).toMatchObject({
+    applied: true,
+    stages: { staticMigration: 'completed', infrastructureCleanup: 'incomplete', projectVerification: 'not-run' },
+    verification: { status: 'not-run' },
+  })
   for (const file of ['src/auto-imports.d.ts', 'src/components.d.ts', 'dist']) expect(existsSync(resolve(root, file))).toBe(false)
   expect(readFileSync(resolve(root, 'vite.config.mts'), 'utf8')).not.toMatch(/unplugin-auto-import|unplugin-vue-components/)
+  // Agent runs real project typecheck and build in the workspace
   execFileSync('npm', ['run', 'typecheck'], { cwd: root, encoding: 'utf8' })
   expect(execFileSync('npm', ['run', 'build'], { cwd: root, encoding: 'utf8' })).toContain('SSR verified:')
-  expect(planMigration({ root }).status).toBe('already-clean')
-  expect(finalizeMigration({ root, apply: true }).status).toBe('already-clean')
+  // Simulate native package manager removal of legacy dependencies
+  const pkg = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8'))
+  delete pkg.devDependencies['unplugin-auto-import']
+  delete pkg.devDependencies['unplugin-vue-components']
+  writeFileSync(resolve(root, 'package.json'), JSON.stringify(pkg, null, 2) + '\n')
+  expect(planMigration({ root, isCustomElement })).toMatchObject({
+    status: 'already-clean',
+    stages: { staticMigration: 'unverified', infrastructureCleanup: 'completed', projectVerification: 'not-run' },
+    staticDetection: { imports: 'unavailable-no-registry', components: 'registry-free', directives: 'registry-free' },
+  })
+  expect(finalizeMigration({ root, isCustomElement, apply: true }).status).toBe('already-clean')
 })

@@ -122,9 +122,20 @@ An import from a nested repo to a host-only module (`@/stores/usePortalStore`) i
 expose it as an explicit package dependency; do not inject the host alias. If the batch includes
 the nested repo, pass `--allow-nested-repos <its exact root>` and commit separately.
 
-## Test global mocks
+## Test global mocks & VTU component stubs (semantic repair, no generic mock generator)
 
-`audit --json` groups these into `tasks[kind=test-global-mock]` by `symbol` + proven `module`:
+`audit --json` detects global mocks (`vi.stubGlobal`, `globalThis`/`window`/`global` assignments,
+`vi.spyOn(globalThis, ...)`, `Object.assign(globalThis|window|global, ...)`) and Vue Test Utils
+`global.components` overrides (both per-spec `mount(..., { global: { components } })` and Vitest
+`setupFiles` assignments/spreads such as `config.global.components = { ...UI_COMPONENT_STUBS }`).
+It groups them into `tasks[kind=test-global-mock]` and `tasks[kind=test-global-component]` by
+`symbol` + proven `module`.
+
+Do **not** run a generic mock-generation script. Every test mock encodes a specific contract with
+the unit under test and must be repaired semantically while keeping all real business assertions
+untouched.
+
+### 1. Replacing global composable/function mocks (`test-global-mock`)
 
 ```json
 {
@@ -139,29 +150,89 @@ the nested repo, pass `--allow-nested-repos <its exact root>` and commit separat
 }
 ```
 
-Replace global injection with an explicit module mock that keeps the same export shape:
+Choose the narrowest replacement that preserves the module's real export shape and test intent:
+
+- **Partial module mock (preserves unrelated exports from the same module):**
 
 ```ts
 // before
 vi.stubGlobal('useRoute', vi.fn(() => ({ query: {} })))
 
 // after
+const mockUseRoute = vi.hoisted(() => vi.fn(() => ({ query: {} })))
 vi.mock('vue-router', async importOriginal => ({
   ...await importOriginal<typeof import('vue-router')>(),
-  useRoute: vi.fn(() => ({ query: {} })),
+  useRoute: mockUseRoute,
 }))
 ```
 
-- `globalThis.useModelStore = ...` follows the same rule.
-- `vi.stubGlobal('ElButton', Mock)` mocks a component import; import the component explicitly in
-  the test and mock its module instead.
-- `mount(Component, { global: { components: { ElButton: Mock } } })` must become
-  `global: { stubs: { ElButton: Mock } }`.
-- When `sourceResolution` is `'unresolved'` and `candidates` lists several modules, inspect the
-  test's existing imports. If the module still cannot be proven, keep an explicit import and ask;
-  do not guess.
-- Update the test's own imports in the same edit; a `vi.mock` for a module that the test never
-  imports has no effect.
+- **Per-test return value overrides:** hoist a shared spy via `vi.hoisted(...)` (or import the mocked
+  function and call `vi.mocked(useRoute).mockReturnValue(...)` in `beforeEach` / individual tests)
+  instead of mutating `window.useRoute = ...` or `global.useRoute = ...`.
+- **Spying on real implementations:** replace `vi.spyOn(globalThis, 'useFoo')` with
+  `import * as fooMod from '@/composables/foo'` + `vi.spyOn(fooMod, 'useFoo')` (or `vi.mock` when
+  the ESM namespace is non-configurable).
+- **Bulk `Object.assign(window, { ... })` / `globalThis` setup:** split by proven source module
+  (each module gets its own `vi.mock(...)` or real import/DI), never blindly forwarding every key to
+  one fake module.
+- **Unresolved sources:** when `sourceResolution` is `'unresolved'` and `candidates` lists several
+  modules, inspect the test's and SUT's real imports. If the module still cannot be proven, keep an
+  explicit import or ask — never guess from a name prefix.
+- **Keep imports & mocks aligned:** `vi.mock('<specifier>', ...)` must match the resolved module
+  that the SUT actually imports after migration (for example `@/stores/user` vs `./stores/user`
+  resolving to the same file, or `element-plus` when the SUT imports `{ ElMessage } from 'element-plus'`).
+
+### 2. Moving VTU `global.components` to `global.stubs` & reviewing `global.directives` (`test-global-component`, `test-global-directive`)
+
+Once SFCs explicitly `import { ElButton } from 'element-plus'`, Vue resolves `ElButton` directly
+from the local import binding rather than looking it up in `app.config.globalProperties` /
+`global.components`. Overrides registered in `global.components` silently stop intercepting the
+component! Similarly, when an auto-imported directive migrates to a per-file local import
+(`import { ElLoadingDirective as vLoading } from 'element-plus'`), VTU `global.directives` /
+`config.global.directives` stubs no longer intercept it unless the directive is genuinely registered
+globally at runtime.
+
+- **Check shared helper blast radius:** when `audit --json` finds a global mock or VTU stub inside
+  a Vitest `setupFiles` module or a shared test helper (for example `src/test/helpers.ts`), read
+  `task.affectedTestFiles` along with `originalBinding` and `currentBinding` so you run Vitest on
+  every importing spec file after updating the helper.
+
+- **In Vitest `setupFiles` (including shared stub maps such as `UI_COMPONENT_STUBS`):**
+
+```ts
+// before (src/test/setup.ts)
+import { config } from '@vue/test-utils'
+import { UI_COMPONENT_STUBS } from './ui-stubs'
+config.global.components = { ...UI_COMPONENT_STUBS }
+
+// after (src/test/setup.ts)
+import { config } from '@vue/test-utils'
+import { UI_COMPONENT_STUBS } from './ui-stubs'
+config.global.stubs = { ...config.global.stubs, ...UI_COMPONENT_STUBS }
+```
+
+- **In individual test files:**
+
+```ts
+// before
+mount(Page, { global: { components: { ElDialog: DialogStub } } })
+
+// after
+mount(Page, { global: { stubs: { ElDialog: DialogStub } } })
+```
+
+- **Check stub public APIs:** when a composite component accesses a ref on a stubbed child (for
+  example `ElInputNumber` reading `inputRef.value.input`), update the stub to expose that expected
+  ref/slot/emit rather than weakening assertions in the test.
+
+### 3. Batched verification & preserving real business assertions
+
+- Group affected test files by module/feature (typically 3–10 files per batch) and run Vitest on
+  each batch immediately after editing: `pnpm vitest run <batch-files>`.
+- **Never delete, weaken, or `skip` real business assertions** to get a green run. If an assertion
+  fails after switching from a global stub to `vi.mock` or `global.stubs`, inspect why the contract
+  diverged (missing named export, missing `expose(...)`, wrong mock reset timing, or unmocked
+  sibling composable) and fix the mock/stub contract instead.
 
 ## ESLint, Oxlint and other generated-file consumers
 
@@ -197,29 +268,46 @@ script's purpose before changing it.
 final `files` entry would disappear needs an explicit `include` first. Keep computed ESLint paths
 and YAML references for manual review.
 
-## Multi-entry, Element Plus styles and `v-loading`
+## Multi-entry, Element Plus styles and deterministic directive migration (`v-loading` & custom directives)
 
 `preflight.entries.discovered` includes HTML/multi-page entries, `src/{main,index}.*`, and any
 file under `src/` that calls `createApp`/`createSSRApp` (for example
 `src/dev/image-editor-offline-main.ts`). `preflight.entries.gaps` and
 `tasks[kind=style-coverage|entry-coverage]` list entries that diverge.
 
-Before removing the resolver:
+How `migrate` handles directives deterministically:
 
-1. Confirm every entry imports the full Element Plus theme (`element-plus/dist/index.css` or
-   `theme-chalk`), or pass `--external-styles element-plus` after an equivalent strategy.
-2. For a high-frequency directive such as `v-loading` (`tasks[kind=high-frequency-directive]`),
-   prefer one application-level registration in every entry over per-file imports:
+1. **Verified source only:** directive module sources come strictly from `GlobalDirectives`,
+   resolver mappings, or existing `app.directive` registrations — never guessed by directive name.
+   `GlobalDirectives` type declarations are **never** treated as proof of runtime registration.
+2. **Local explicit import by default:** without `--global-directives`, `migrate` preserves original
+   per-file scope and inserts `import { ElLoadingDirective as vLoading } from 'element-plus'` (or
+   the verified local/custom directive import) in each file using the directive. It never
+   auto-expands scope based on usage frequency.
+3. **Explicit opt-in global registration (`--global-directives <list>`):** when you or the user
+   explicitly choose to register a public directive at the application level (for example
+   `migrate --global-directives loading`), `migrate` verifies all 7 preconditions — single
+   unambiguous app instance per entry, all entries discovered, no conflicting same-name bindings,
+   unconditional pre-`mount` registration timing, standalone `GlobalDirectives` typing, style
+   side-effect coverage, and test setup `config.global.directives` coverage — then inserts the
+   explicit import and `app.directive('<name>', ...)` in every entry plus `src/global-directives.d.ts`:
 
    ```ts
-   // src/main.ts and every other entry (src/dev/*-main.ts, additional HTML entries)
-   import { ElLoading } from 'element-plus'
-   app.use(ElLoading)
+   // inserted into src/main.ts and every other entry (e.g. src/dev/*-main.ts)
+   import { ElLoadingDirective } from 'element-plus'
+   app.directive('loading', ElLoadingDirective)
    ```
 
-   Then set `ignoreDirectives: ['loading']` or pass `--ignore-directives loading`.
-3. Remove per-file `import { ElLoadingDirective as vLoading }` from files that no longer need it.
-4. Verify a production build per entry and spot-check the loading overlay at runtime.
+   `check` recognizes real `app.directive` / `app.use` registrations automatically — do **not** add
+   `--ignore-directives loading` to mask unmigrated directives.
+4. **Preserved local & conflicting custom directives:** component-local `const vLoading = ...`
+   bindings stay untouched; an existing conflicting `app.directive('loading', customImpl)` is never
+   overwritten and is emitted as a manual finding for review.
+5. **Safe fallback:** if an explicitly selected directive fails any safety precondition (for example
+   conditional/multi-instance `createApp`, an SSR helper, or unconfirmed Vitest `setupFiles`
+   directive coverage), `migrate` falls back to per-file local directive imports (or a manual
+   finding when styles/source/Git boundary are unresolved).
+6. **Verify production builds** per entry and spot-check directive behavior at runtime.
 
 `RouterLink`/`RouterView` import from `vue-router`; `definePage` imports from
 `vue-router/experimental`. Preserve registry overrides such as a local `ElMessage` wrapper.
@@ -227,7 +315,7 @@ Before removing the resolver:
 ## Plugin exit review
 
 - **Partial scan.** Fix diagnostics for compiler errors, unsupported SFC blocks, unresolved Vue
-  metadata and alias fallbacks before verification.
+  metadata and local regex/resolver alias fallbacks before teardown.
 - **Dynamic Vite or Vitest config.** Trace computed arrays, inline module loading, object spreads
   and shared helpers before removing calls or dependencies.
 - **Generated declarations and ESLint globals.** Check other generators and explicit references
@@ -236,8 +324,10 @@ Before removing the resolver:
 - **Partial capability exit.** Keep `unplugin-vue-components` while directives still use it.
 - **Git or workspace boundary.** Resolve ownership before opting in to edits. Leave parent
   workspace manifests to their owners.
-- **Partial apply.** `finalize --apply` can report `applied: true` with `applyState: 'partial'`
-  and `status: 'manual-review'`. The safe cleanup is done, but target 2 is not. Read each remaining
-  item's `owner` and `nextStep`, finish it, then re-run `plan` → `verify` → `finalize`.
-- **Verification failed or could not be isolated.** Fix command/config/dependency errors and
-  re-run the same targeted verification before applying cleanup.
+- **Native dependency uninstall.** `finalize --apply` intentionally does not edit `package.json` or
+  lockfiles. After applying config/artifact cleanup, run the exact native command reported in
+  `dependencyRemovals[].command` (e.g. `pnpm remove unplugin-auto-import unplugin-vue-components`),
+  then re-run `plan` to confirm `status: 'already-clean'` and `stages.infrastructureCleanup: 'completed'`.
+- **Real project verification.** `stages.projectVerification` is always `'not-run'`. Execute the
+  project's real `typecheck`, `lint`, `test`, and `build` commands in the actual workspace or a
+  clean Git worktree before claiming acceptance.

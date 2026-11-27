@@ -539,7 +539,7 @@ describe('built CLI', { timeout: 120_000 }, () => {
     expect(invoke(root, 'check', '--no-report', '--category', 'imports').stdout).toContain('Scan failed')
   })
 
-  test('supports lifecycle previews, verification and apply in the built CLI', () => {
+  test('supports lifecycle previews, dependency removal handoff and apply in the built CLI', () => {
     const config = "import Auto from 'unplugin-auto-import/vite'; export default { plugins: [Auto()] }"
     const root = createProject({
       [screen]: 'export const value = 1', [views]: '<template><div/></template>',
@@ -550,21 +550,25 @@ describe('built CLI', { timeout: 120_000 }, () => {
     expect(textPlan.status).toBe(0)
     expect(textPlan.stdout).toContain('Migration ready')
     expect(textPlan.stdout).toContain('Edit vite.config.ts')
+    expect(textPlan.stdout).toContain('Remove dependency unplugin-auto-import')
+    expect(textPlan.stdout).toContain('Verification — not-run')
     const jsonPlan = invoke(root, 'plan', ...capabilities, '--json')
     const parsedPlan = JSON.parse(jsonPlan.stdout)
-    expect(parsedPlan).toMatchObject({ status: 'ready', targetCapabilities: ['script-imports', 'generated-type-declarations'] })
+    expect(parsedPlan).toMatchObject({
+      status: 'ready',
+      targetCapabilities: ['script-imports', 'generated-type-declarations'],
+      stages: { staticMigration: 'completed', infrastructureCleanup: 'incomplete', projectVerification: 'not-run' },
+      verification: { status: 'not-run' },
+      dependencyRemovals: [{ plugin: 'unplugin-auto-import', packageManager: 'npm', command: 'npm uninstall unplugin-auto-import' }],
+    })
     expect(parsedPlan.toolVersion).toBeTruthy()
     expect(parsedPlan.plannedEdits[0]).toMatchObject({ relativeFile: 'vite.config.ts' })
     expect(parsedPlan.plannedEdits[0].before).toBeUndefined()
     const detailedPlan = JSON.parse(invoke(root, 'plan', ...capabilities, '--json', '--detailed').stdout)
     expect(detailedPlan.plannedEdits[0].before).toContain('Auto()')
-    const skipped = invoke(root, 'verify', ...capabilities, '--json')
-    expect(skipped.status).toBe(1)
-    expect(JSON.parse(skipped.stdout)).toMatchObject({ status: 'manual-review', isolatedVerification: { status: 'skipped' } })
-    const commands = ['--verify-cmd', 'build=test -f components.d.ts', '--verify-cmd', 'typecheck=test ! -f src/auto-imports.d.ts']
-    const verified = invoke(root, 'verify', ...capabilities, '--json', ...commands)
-    expect(verified.status).toBe(0)
-    expect(JSON.parse(verified.stdout).isolatedVerification.commands).toMatchObject([{ passed: true }, { passed: true }])
+    // Removed `verify` command is rejected cleanly
+    const removedVerify = invoke(root, 'verify', ...capabilities)
+    expect(removedVerify.status).toBe(2)
     const preview = invoke(root, 'finalize', '--dry-run', ...capabilities)
     expect(preview.status).toBe(0)
     expect(preview.stdout).toContain('Dry run. No files written.')
@@ -578,44 +582,51 @@ describe('built CLI', { timeout: 120_000 }, () => {
     expect(JSON.parse(review.stdout)).toMatchObject({ status: 'manual-review', applied: false })
     expect(invoke(reviewRoot, 'finalize', '--dry-run', ...capabilities).status).toBe(0)
     expect(invoke(root, 'finalize', '--apply', '--dry-run').status).toBe(2)
-    expect(invoke(root, 'finalize', '--apply', ...capabilities, '--verify-cmd', 'exit 7').status).toBe(1)
-    expect(readFileSync(resolve(root, 'vite.config.ts'), 'utf8')).toBe(config)
-    const applied = invoke(root, 'finalize', '--apply', ...capabilities, '--json', ...commands)
+    const applied = invoke(root, 'finalize', '--apply', ...capabilities, '--json')
     expect(applied.status).toBe(0)
-    expect(JSON.parse(applied.stdout)).toMatchObject({ status: 'completed', applied: true })
+    expect(JSON.parse(applied.stdout)).toMatchObject({
+      status: 'completed', applied: true,
+      stages: { staticMigration: 'completed', infrastructureCleanup: 'incomplete', projectVerification: 'not-run' },
+      verification: { status: 'not-run' },
+    })
     expect(readFileSync(resolve(root, 'vite.config.ts'), 'utf8')).not.toContain('Auto')
     expect(existsSync(resolve(root, 'components.d.ts'))).toBe(true)
     expect(existsSync(resolve(root, 'src/auto-imports.d.ts'))).toBe(false)
+    // package.json is NOT edited directly; dependency removal is delegated to the package manager
+    expect(readFileSync(resolve(root, 'package.json'), 'utf8')).toContain('unplugin-auto-import')
     expect(invoke(root, 'finalize', ...capabilities, '--json').status).toBe(0)
   })
 
-  test('enforces required gates for explicit commands and shows pending lockfile edits', () => {
+  test('delegates dependency uninstall to native package manager and never edits package.json or lockfiles', () => {
     const manifest = '{"scripts":{"lintcheck":"eslint ."},"devDependencies":{"unplugin-auto-import":"1"}}'
+    const lockContent = "lockfileVersion: '9.0'\n"
     const root = createProject({
       [screen]: 'export {}', [views]: '<template><div/></template>',
       'package.json': manifest,
+      'pnpm-lock.yaml': lockContent,
     })
-    const flags = ['--category', 'imports', '--verify-cmd', 'pnpm run lintcheck', '--json']
-    const checked = invoke(root, 'verify', ...flags)
-    expect(JSON.parse(checked.stdout)).toMatchObject({ status: 'manual-review', manualReview: [{ code: 'verification-incomplete' }] })
-    const blocked = invoke(root, 'finalize', '--apply', ...flags)
-    expect(blocked.status).toBe(1)
-    expect(JSON.parse(blocked.stdout)).toMatchObject({ status: 'blocked', applied: false, blockers: [{ code: 'verification-incomplete' }] })
+    const plan = JSON.parse(invoke(root, 'plan', '--category', 'imports', '--json').stdout)
+    expect(plan).toMatchObject({
+      status: 'ready',
+      dependencyRemovals: [{
+        plugin: 'unplugin-auto-import',
+        packageManager: 'pnpm',
+        command: 'pnpm remove unplugin-auto-import',
+      }],
+      verification: { status: 'not-run' },
+    })
+    expect(plan.plannedEdits.some((edit: { file: string }) => edit.file.endsWith('package.json') || edit.file.endsWith('pnpm-lock.yaml'))).toBe(false)
+    const applied = invoke(root, 'finalize', '--apply', '--category', 'imports', '--json')
+    expect(applied.status).toBe(0)
     expect(readFileSync(resolve(root, 'package.json'), 'utf8')).toBe(manifest)
-    const waived = invoke(root, 'verify', '--category', 'imports', '--verify-cmd', 'true', '--allow-incomplete-verification', '--json')
-    expect(waived.status).toBe(0)
-    expect(JSON.parse(waived.stdout).isolatedVerification).toMatchObject({
-      missingGates: ['typecheck', 'build'], verificationWaiver: { missingGates: ['typecheck', 'build'] },
+    expect(readFileSync(resolve(root, 'pnpm-lock.yaml'), 'utf8')).toBe(lockContent)
+    // Re-running plan before `pnpm remove` reports manual-review for dependency uninstall (not already-clean)
+    const afterPlan = JSON.parse(invoke(root, 'plan', '--category', 'imports', '--json').stdout)
+    expect(afterPlan).toMatchObject({
+      status: 'manual-review',
+      manualReview: [expect.objectContaining({ code: 'remove-dependencies', owner: 'agent' })],
+      stages: { infrastructureCleanup: 'incomplete', projectVerification: 'not-run' },
     })
-    expect(invoke(root, 'verify', '--category', 'imports', '--verify-cmd', 'true', '--allow-incomplete-verification').stdout)
-      .toContain('Verification waiver')
-    const lockfile = resolve(root, 'pnpm-lock.yaml')
-    writeFileSync(lockfile, "lockfileVersion: '9.0'\n")
-    for (const command of [['plan'], ['finalize', '--dry-run']]) {
-      const plan = invoke(root, ...command, '--category', 'imports', '--json')
-      expect(JSON.parse(plan.stdout).plannedEdits).toContainEqual(expect.objectContaining({ file: lockfile, pending: true }))
-    }
-    expect(invoke(root, 'plan', '--category', 'imports').stdout).toContain('Pending edit pnpm-lock.yaml')
   })
 
   test('fails CLI check and migrate with exit 2 if an enabled registry is missing', () => {
@@ -811,9 +822,6 @@ describe('built CLI', { timeout: 120_000 }, () => {
     expect(preview.stdout).toContain('Dry run. No files written.')
     expect(preview.stdout).toContain('Completeness — incomplete')
     expect(invoke(reviewRoot, 'finalize', '--dry-run', ...capabilities, '--fail-on-incomplete').status).toBe(1)
-    const strictVerify = invoke(reviewRoot, 'verify', ...capabilities, '--fail-on-incomplete', '--json')
-    expect(strictVerify.status).toBe(1)
-    expect(JSON.parse(strictVerify.stdout)).toMatchObject({ status: 'manual-review', completeness: { status: 'incomplete' } })
   })
 
   test('shows skipped tests and preflight risks before migration', () => {
@@ -861,9 +869,8 @@ describe('built CLI', { timeout: 120_000 }, () => {
         devDependencies: { 'unplugin-auto-import': '1' },
       }),
     })
-    const commands = ['--verify-cmd', 'build=test -f src/web.auto-imports.d.ts', '--verify-cmd', 'typecheck=true']
     const partialRoot = fixture()
-    const applied = invoke(partialRoot, 'finalize', '--apply', '--capabilities', 'script-imports', '--json', ...commands)
+    const applied = invoke(partialRoot, 'finalize', '--apply', '--capabilities', 'script-imports', '--json')
     // A manual-review apply already exits 1 by design; the JSON and text carry the apply state.
     expect(applied.status).toBe(1)
     const parsed = JSON.parse(applied.stdout)
@@ -876,14 +883,14 @@ describe('built CLI', { timeout: 120_000 }, () => {
       expect.objectContaining({ code: 'unhandled-consumer', file: resolve(partialRoot, 'src/web.auto-imports.d.ts') }),
     ]))
 
-    const text = invoke(fixture(), 'finalize', '--apply', '--capabilities', 'script-imports', ...commands)
+    const text = invoke(fixture(), 'finalize', '--apply', '--capabilities', 'script-imports')
     expect(text.status).toBe(1)
     expect(text.stdout).toContain('Apply state: partial')
-    expect(text.stdout).toContain('Target 2 is not complete')
+    expect(text.stdout).toContain('Infrastructure cleanup is not complete')
 
-    const preview = invoke(fixture(), 'finalize', '--dry-run', '--capabilities', 'script-imports', ...commands)
+    const preview = invoke(fixture(), 'finalize', '--dry-run', '--capabilities', 'script-imports')
     expect(preview.status).toBe(0)
-    const strict = invoke(fixture(), 'finalize', '--dry-run', '--capabilities', 'script-imports', '--fail-on-incomplete', '--json', ...commands)
+    const strict = invoke(fixture(), 'finalize', '--dry-run', '--capabilities', 'script-imports', '--fail-on-incomplete', '--json')
     expect(strict.status).toBe(1)
     expect(JSON.parse(strict.stdout)).toMatchObject({ dryRun: true, applyState: 'none', completeness: { status: 'incomplete' } })
   })
@@ -1111,13 +1118,11 @@ describe('built CLI', { timeout: 120_000 }, () => {
       [screen]: 'export const ok = 1\n',
       [views]: '<template><div /></template>',
     })
-    const pass = `${JSON.stringify(process.execPath)} -e "process.exit(0)"`
-    const partial = invoke(root, 'finalize', '--capabilities', 'script-imports', '--apply', '--fail-on-incomplete',
-      '--verify-cmd', `build=${pass}`, '--verify-cmd', `typecheck=${pass}`)
+    const partial = invoke(root, 'finalize', '--capabilities', 'script-imports', '--apply', '--fail-on-incomplete')
     expect(partial.status).toBe(1)
     expect(partial.stdout).toContain('Project exit — incomplete')
-    expect(partial.stdout).toContain('Selected capabilities reached exit, but project-wide Target 2 is not complete')
-    expect(partial.stdout).not.toContain('Target 2 reached for the project.')
+    expect(partial.stdout).toContain('Selected capabilities reached exit, but project-wide infrastructure cleanup is not complete')
+    expect(partial.stdout).not.toContain('Infrastructure cleanup complete for the project.')
   })
 
   test('reports SourceScope roots and out-of-scope entries or paths, and honors --src-dirs', () => {
@@ -1227,10 +1232,6 @@ describe('built CLI', { timeout: 120_000 }, () => {
       '--apply',
       '--category',
       'imports',
-      '--verify-cmd',
-      'typecheck=node -e ""',
-      '--verify-cmd',
-      'build=node -e ""',
       '--json',
     )
     expect(blockedFinalize.status).toBe(1)
@@ -1266,10 +1267,6 @@ describe('built CLI', { timeout: 120_000 }, () => {
       'src,app',
       '--category',
       'imports',
-      '--verify-cmd',
-      'typecheck=node -e ""',
-      '--verify-cmd',
-      'build=node -e ""',
       '--json',
     )
     expect(finalized.status).toBe(0)
@@ -1277,13 +1274,31 @@ describe('built CLI', { timeout: 120_000 }, () => {
       status: 'completed',
       applied: true,
       applyState: 'complete',
-      completeness: { status: 'completed', outOfScopeEntries: 0, reasons: [] },
-      projectExit: { status: 'completed' },
+      completeness: { outOfScopeEntries: 0 },
+      dependencyRemovals: [expect.objectContaining({ plugin: 'unplugin-auto-import' })],
+      stages: { staticMigration: 'completed', infrastructureCleanup: 'incomplete', projectVerification: 'not-run' },
     })
     expect(existsSync(resolve(root, 'src/auto-imports.d.ts'))).toBe(false)
+    // After native package manager uninstall, plan reports already-clean and projectExit completed
+    writeFileSync(resolve(root, 'package.json'), JSON.stringify({ type: 'module', devDependencies: {} }, null, 2))
+    const done = invoke(root, 'plan', '--src-dirs', 'src,app', '--category', 'imports', '--json')
+    expect(done.status).toBe(0)
+    expect(JSON.parse(done.stdout)).toMatchObject({
+      status: 'already-clean',
+      completeness: { status: 'completed', outOfScopeEntries: 0, reasons: [] },
+      projectExit: { status: 'completed' },
+      stages: { staticMigration: 'unverified', infrastructureCleanup: 'completed', projectVerification: 'not-run' },
+      staticDetection: { imports: 'unavailable-no-registry' },
+    })
+
+    // Human-readable `plan --fail-on-incomplete` on an already-clean project exits 0 with explicit unverified staticMigration note
+    const cleanText = invoke(root, 'plan', '--src-dirs', 'src,app', '--category', 'imports', '--fail-on-incomplete')
+    expect(cleanText.status).toBe(0)
+    expect(cleanText.stdout).toContain('Stages — static migration unverified · infrastructure cleanup completed · project verification not-run')
+    expect(cleanText.stdout).toContain('staticMigration is unverified')
   })
 
-  test('unifies lifecycle exit codes across plan, verify, and finalize for scan failures and strict completeness', () => {
+  test('unifies lifecycle exit codes across plan and finalize for scan failures and strict completeness', () => {
     const failedRoot = createProject({
       'vite.config.ts': "import Auto from 'unplugin-auto-import/vite'\nexport default { plugins: [Auto()] }",
       'auto-imports.d.ts': declarations,
@@ -1291,7 +1306,6 @@ describe('built CLI', { timeout: 120_000 }, () => {
       [views]: '<template><div /></template>',
     })
     expect(invoke(failedRoot, 'plan', '--json').status).toBe(2)
-    expect(invoke(failedRoot, 'verify', '--json').status).toBe(2)
     expect(invoke(failedRoot, 'finalize', '--dry-run', '--json').status).toBe(2)
     expect(invoke(failedRoot, 'finalize', '--apply', '--json').status).toBe(2)
 
@@ -1302,7 +1316,6 @@ describe('built CLI', { timeout: 120_000 }, () => {
       [views]: '<script setup lang="coffee">ok = 1</script><template><div /></template>',
     })
     expect(invoke(partialRoot, 'plan', '--strict-completeness', '--json').status).toBe(2)
-    expect(invoke(partialRoot, 'verify', '--strict-completeness', '--json').status).toBe(2)
     expect(invoke(partialRoot, 'finalize', '--dry-run', '--strict-completeness', '--json').status).toBe(2)
   })
 })

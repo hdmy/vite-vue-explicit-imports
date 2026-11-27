@@ -12,18 +12,20 @@ that cannot be automated safely.
 | Phase | Command | What to read |
 | --- | --- | --- |
 | 1. Strategy and preflight | `audit --json`, `check --no-report --json` | `preflight.tests`, `preflight.directives`, `preflight.entries`, `preflight.nestedRepos`, `configReferences`, `tasks` |
-| 2. Deterministic batch | `migrate --dry-run <paths>` then `migrate <paths>`, then the project's `eslint --fix`/`oxlint --fix` | `changed`, `manual`, `skipped`, `completeness` |
-| 3. Targeted agent fixes | edit `tasks[].affectedFiles` via `audit --json` | `tasks` (`kind`, `symbol`, `module`, `sourceResolution`, `candidates`, `suggestedAction`) and `findings[].conflict` |
-| 4. Full verification | project typecheck, ESLint, Oxlint, tests, production build; `check --fail-on-incomplete` | `completeness.status`, `diagnostics`, repeated `migrate` diff |
-| 5. Safe exit | `plan` → `verify` → `finalize --dry-run` → `finalize --apply` | `status`, `applied`, `manualReview`, `blockers`, `isolatedVerification` |
+| 2. Deterministic batch | `migrate --dry-run <paths>` then `migrate <paths>` (add `--global-directives <list>` only when explicitly choosing app-level directive registration), then the project's `eslint --fix`/`oxlint --fix` | `changed`, `manual`, `skipped`, `globalDirectives`, `completeness` |
+| 3. Targeted agent fixes | edit `tasks[].affectedFiles` via `audit --json`; verify affected tests in batches | `tasks` (`kind`, `symbol`, `module`, `sourceResolution`, `originalBinding`, `currentBinding`, `affectedTestFiles`, `candidates`, `suggestedAction`) and `findings[].conflict` |
+| 4. Static completeness | `check --include-tests --fail-on-incomplete`, repeated `migrate --dry-run` | `completeness.status`, `diagnostics`, zero diff on repeat |
+| 5. Infrastructure exit & real verification | `plan` → `finalize --dry-run` → `finalize --apply` → native package manager remove → real `typecheck`/`lint`/`test`/`build` in workspace or Git worktree (diff before vs after failure items) | `status`, `stages`, `dependencyRemovals`, `verification`, `manualReview`, `blockers` |
 
 `tasks` is the agent contract. Each entry has `kind`, optional `symbol`, `module` (only when proven),
-`sourceResolution` (`resolved`/`unresolved`), optional `candidates`, `autoFixable`, sorted
-`affectedFiles`, optional `locations`, `suggestedAction` and `verification`. Kinds include
-`test-global-mock`, `test-global-component`, `high-frequency-directive`, `resolver-side-effects`,
-`style-coverage`, `entry-coverage`, `generated-file-reference`, `dynamic-config`,
-`nested-repository` and `test-scope`. The tool never guesses a module: unresolved sources stay
-`unresolved` with candidate modules instead of a fabricated import.
+`sourceResolution` (`resolved`/`unresolved`), optional `originalBinding`, `currentBinding`,
+`affectedTestFiles` (blast radius for Vitest `setupFiles` and shared test helpers), `candidates`,
+`autoFixable`, sorted `affectedFiles`, optional `locations`, `suggestedAction` and `verification`.
+Kinds include `test-global-mock`, `test-global-component`, `test-global-directive`,
+`high-frequency-directive`, `resolver-side-effects`, `style-coverage`, `entry-coverage`,
+`generated-file-reference`, `dynamic-config`, `nested-repository` and `test-scope`. The tool never
+guesses a module: unresolved sources stay `unresolved` with candidate modules instead of a
+fabricated import.
 
 Guardrails for agents: do not edit unrelated business assertions, do not merge nested-repository
 changes into the host repo, do not rewrite Vue template tags or PascalCase names with regex, and do
@@ -32,8 +34,9 @@ template casing are handled by the project's own `eslint --fix`/`oxlint --fix`.
 
 The shipped skill (`skills/vite-vue-explicit-imports/SKILL.md`) and
 [manual fixes](skills/vite-vue-explicit-imports/references/manual-fixes.md) describe the full loop,
-including the ten real component cases, test global mocks, `.oxlintrc.json` consumers, multi-entry
-styles and `v-loading`.
+including component conflicts, mock semantic repair, VTU `global.components` → `global.stubs`,
+`.oxlintrc.json` consumers, multi-entry styles and universal global directives (`v-loading` and
+custom directives).
 
 ## Install
 
@@ -51,7 +54,7 @@ npx skills add hdmy/vite-vue-explicit-imports
 
 ## CLI
 
-Keep the legacy plugins and registry files while migrating. The CLI discovers `.unimport-items.json` or `auto-imports.d.ts`, and `components.d.ts`. It also looks for these declarations and prefixed variants such as `src/web.components.d.ts` under `src/`. Across `audit`, `check`, `migrate` and lifecycle commands, static config-graph ownership keeps Vite application registries and Vitest-only registries separated so a Vitest declaration cannot pollute application resolution; explicit `--imports-dts`/`--unimport-items`/`--components-dts` and `--test-*`/`--share-test-registry` flags always take precedence.
+Keep the legacy plugins and registry files while migrating. The CLI discovers `.unimport-items.json` or `auto-imports.d.ts`, and `components.d.ts`. It also looks for these declarations and prefixed variants such as `src/web.components.d.ts` under `src/`. Across `audit`, `check`, `migrate` and lifecycle commands, static config-graph ownership keeps Vite application registries and Vitest-only registries separated so a Vitest declaration cannot pollute application resolution; explicit `--imports-dts`/`--unimport-items`/`--components-dts` and `--test-*`/`--share-test-registry` flags always take precedence. Relative local component/directive paths inside relocated or external `--components-dts` files resolve against the project root before falling back to the registry directory so self-recursive components are never misdiagnosed.
 
 When `components.d.ts` misses Element Plus components, the registry is completed from the installed `element-plus` package. This needs evidence (an `element-plus` dependency, an `ElementPlusResolver` configuration, or an existing Element Plus registry mapping) and verifies each name against the package's `global.d.ts` augmentations or its declaration export graph. Names that cannot be verified stay unresolved, and resolver style gating still applies.
 
@@ -67,14 +70,14 @@ pnpm exec vite-vue-explicit-imports check src/pages
 
 Both commands accept file, directory and quoted glob filters relative to the root. `check` prints findings and counts per category and directory. It exits 1 when findings remain and 0 when there are no findings. A failed scan or CLI error takes precedence and exits 2. `migrate` lists changes, manual findings and skipped files. A successful batch, including one with Git boundary skips, exits 0. Both commands exit 2 on a partial scan with `--strict-completeness`.
 
-Exit status only reports whether the command succeeded. Both commands also print a `Completeness` line and include a `completeness` object in JSON: `completed` means the scoped source and tests were scanned with no manual findings and no uncovered application entries, `incomplete` lists what remains (`manual`, `skipped`, `incomplete-scope`, `scan-partial`), and `blocked` mirrors a lifecycle blocker. Discovered application entries outside `--src-dirs` (reported in `sourceScope.outOfScopeEntries` and `completeness.outOfScopeEntries`) mark `sourceScope.kind: 'partial'` and add `incomplete-scope`: batched `check`/`migrate` runs can still succeed with `scopeStatus: 'completed'`, but project-level `completeness.status` never reports `completed` until `--src-dirs` covers those entries. Add `--fail-on-incomplete` to make `check`, `migrate`, `plan`, `verify` and `finalize` exit `1` while the migration is not complete. A batch migration stays successful by default, so existing scripts keep working.
+Exit status only reports whether the command succeeded. Both commands also print a `Completeness` line and include a `completeness` object in JSON: `completed` means the scoped source and tests were scanned with no manual findings and no uncovered application entries, `incomplete` lists what remains (`manual`, `skipped`, `incomplete-scope`, `scan-partial`), and `blocked` mirrors a lifecycle blocker. Discovered application entries outside `--src-dirs` (reported in `sourceScope.outOfScopeEntries` and `completeness.outOfScopeEntries`) mark `sourceScope.kind: 'partial'` and add `incomplete-scope`: batched `check`/`migrate` runs can still succeed with `scopeStatus: 'completed'`, but project-level `completeness.status` never reports `completed` until `--src-dirs` covers those entries. Add `--fail-on-incomplete` to make `check`, `migrate`, `plan`, and `finalize` exit `1` while the migration or cleanup is not complete. A batch migration stays successful by default, so existing scripts keep working.
 
 Shared flags include `--root <dir>`, `--config <file>`, `--src-dirs <list>`, `--category <list>`, `--imports-dts <file>`, `--components-dts <file>`, `--unimport-items <file>`, `--ignore-imports <list>`, `--ignore-components <list>`, `--ignore-directives <list>`, `--include-tests`, `--external-styles <list>`, `--exclude <list>`, `--strict-completeness`, `--fail-on-incomplete` and `--json`. List flags accept comma-separated or repeated values. Configure brace-expansion globs through the JavaScript `exclude` option.
 
-`check` is read-only by default and writes no report. Pass `--report <path>` (or API `report: '<path>'` / `report: true` for `.explicit-imports-report.json`) to write one; `--no-report` keeps the explicit opt-out. The written report includes `toolVersion`, `generatedAt`, scan `scope` (with `sourceScope` and `testScope`), `completeness` and diagnostics. `migrate --dry-run` previews source edits without writing source files or a report. It loads the Vite config for the same resolution as a normal migration, so plug-ins with config-time side effects can still write files. Both commands include `status` and `diagnostics` in JSON and summarize diagnostics in text. Findings continue to describe implicit imports and template usages, including unresolved template components and directives by default (respecting Vue built-ins, self-recursive SFCs, and static `app.component` / `app.directive` / `vue-router` registrations).
+`check` is read-only by default and writes no report. Pass `--report <path>` (or API `report: '<path>'` / `report: true` for `.explicit-imports-report.json`) to write one; `--no-report` keeps the explicit opt-out. The written report includes `toolVersion`, `generatedAt`, scan `scope` (with `sourceScope` and `testScope`), `completeness` and diagnostics. `migrate --dry-run` previews source edits without writing source files or a report. It loads the Vite config for the same resolution as a normal migration, so plug-ins with config-time side effects can still write files. Both commands include `status` and `diagnostics` in JSON and summarize diagnostics in text. Findings continue to describe implicit imports and template usages, including unresolved template components and directives by default (respecting Vue built-ins, self-recursive SFCs, and static `app.component` / `app.directive` / `app.use` / `vue-router` registrations).
 
 - `complete` means the selected files were scanned without diagnostics.
-- `partial` covers unresolved Vue script metadata, unsupported blocks, ambiguous sources and alias fallbacks. If the automatically discovered Vite config fails to load, the scan is partial and uses project tsconfigs and explicit aliases.
+- `partial` covers unresolved Vue script metadata, unsupported blocks, ambiguous sources and local regex/resolver alias fallbacks (bare-package and `node_modules` Vite aliases such as `vue-i18n` do not mark the scan partial). If the automatically discovered Vite config fails to load, the scan is partial and uses project tsconfigs and explicit aliases.
 - `failed` covers script or SFC parse errors, Vue template compile errors, source read errors and failures loading an explicitly requested Vite config. A failed scan exits `2` and prevents migration writes. With `--strict-completeness`, a partial scan also exits `2` and prevents migration writes.
 
 ### Git boundaries and import formatting
@@ -134,8 +137,8 @@ pnpm exec vite-vue-explicit-imports audit --imports-dts src/auto-imports.d.ts --
 
 The JSON output is the agent preflight contract:
 
-- `tasks` — grouped work items. Test global mocks and component overrides are aggregated by symbol and proven module with `affectedFiles`, call `locations`, `suggestedAction: 'review-module-mock' | 'review-global-stub'` and `verification`. Entry, style, directive, resolver, config and nested-repo tasks share the same shape.
-- `preflight.directives` — high-frequency global directives with `occurrences`, `files` and `recommendGlobal`, for choosing one application-level registration over per-file imports.
+- `tasks` — grouped work items. Test global mocks, component overrides, and VTU directive stubs are aggregated by symbol and proven module with `originalBinding`, `currentBinding`, `affectedFiles`, `affectedTestFiles` (for Vitest `setupFiles` and shared test helpers), call `locations`, `suggestedAction: 'review-module-mock' | 'review-global-stub' | 'review-directive-stub'`, `reason`, and `verification`. Entry, style, directive, resolver, config and nested-repo tasks share the same shape.
+- `preflight.directives` — auto-imported directives with `occurrences`, `files`, `defaultStrategy` (`'local-explicit' | 'already-global'`), and runtime `registeredGlobally` (never inferred from `GlobalDirectives` type declarations).
 - `preflight.entries` — every application entry (`html`, `convention`, `create-app`) with the UI `styles` it loads and its `uses`/`components`/`directives` registrations, plus `gaps` where entries diverge (for example a `src/dev/*-main.ts` entry missing `app.use(ElLoading)`).
 - `preflight.tests`, `preflight.nestedRepos`, `preflight.manualDecisions` — test scope, Git ownership and decisions such as unconfirmed resolver side effects or dynamic config.
 - `configReferences` — static references from ESLint, `.oxlintrc.json`, tsconfig, Vite/Vitest configs and package scripts to generated files, with `removableSafely`, `manualReview`, the source `line` for code references and `jsonPath` for JSON references. A package script that consumes the generated file (reads, copies, lints, passes it as an argument or regenerates it) is a deletion-blocking consumer and becomes a `manual-review` item; a script that only asserts the file is absent (for example a build check) is advisory and does not protect it. Scripts are never edited automatically.
@@ -159,9 +162,11 @@ const graph = discoverConfigDependencies({ root: '.', config: 'vite.web.config.m
 
 The graph analyzes Vite, Vitest, shared configuration, ESLint, `.oxlintrc.json`, TypeScript and package manifests without executing configuration code. Scripts that only assert a generated file is absent (for example a build check) are listed in `scriptReferences` and do not block deletion. Scripts that consume the file (read, copy, lint, pass as an argument or regenerate it) are `script-consumer` consumers: the generated file is kept and the script requires manual review. Plugin entries include their static options, capabilities, and source spans. Generated files list the configurations that generate or consume them. `safeToDelete` from static discovery requires an existing, empty in-project file, no active generators, and no unhandled consumers or configuration uncertainty. The lifecycle separately evaluates which files become eligible after planned plugin and consumer edits. TypeScript glob coverage drops a deleted file automatically. Verify the resulting project with typecheck after removing generated declarations. Review `manualReview` before editing dynamic or shared configuration.
 
-## Plan, migrate, verify, and finalize
+## Plan, migrate, and finalize
 
-Use `plan` to identify the targeted plugins, findings and cleanup work. Run `migrate` on reviewed batches, then use `verify` and `finalize` for plugin exit. The lifecycle commands support `--json`, `--category`, and `--capabilities`. Select either categories or capabilities. With neither flag, the lifecycle targets all detected capabilities. It scans project sources and tests. Generated declarations and ESLint globals are included when their generating capabilities are targeted. A plugin stays in place while it still serves an unselected source capability.
+Use `plan` to identify targeted plugins, findings, config consumers, and cleanup work. Run `migrate` on reviewed batches, then use `finalize` for safe plugin and generated-file teardown. Dependency removal and lockfile updates are delegated to the project's native package manager (`pnpm remove`, `npm uninstall`, `yarn remove`, or `bun remove`), and real verification (`typecheck`, `lint`, `test`, `build`) runs directly in the workspace or a Git worktree.
+
+The lifecycle commands support `--json`, `--category`, and `--capabilities`. Select either categories or capabilities. With neither flag, the lifecycle targets all detected capabilities. It scans project sources and tests. Generated declarations and ESLint globals are included when their generating capabilities are targeted. A plugin stays in place while it still serves an unselected source capability.
 
 `--capabilities` accepts `script-imports`, `template-components`, `template-directives`, `resolver-side-effects`, `generated-type-declarations` and `generated-eslint-globals`. The first three correspond to the `imports`, `components` and `directives` categories.
 
@@ -169,32 +174,39 @@ Use `plan` to identify the targeted plugins, findings and cleanup work. Run `mig
 pnpm exec vite-vue-explicit-imports plan --category imports
 pnpm exec vite-vue-explicit-imports migrate --category imports --dry-run src
 pnpm exec vite-vue-explicit-imports migrate --category imports src
-pnpm exec vite-vue-explicit-imports verify --category imports --verify-cmd 'pnpm run typecheck' --verify-cmd 'pnpm run build'
 pnpm exec vite-vue-explicit-imports finalize --dry-run --category imports
-pnpm exec vite-vue-explicit-imports finalize --apply --category imports --verify-cmd 'pnpm run typecheck' --verify-cmd 'pnpm run build'
+pnpm exec vite-vue-explicit-imports finalize --apply --category imports
+# Then remove dependencies with the project's native package manager and run real checks:
+pnpm remove unplugin-auto-import
+pnpm run typecheck && pnpm run lint && pnpm run test:unit && pnpm run build
 ```
 
-- `plan` prints proposed diffs and deletions, retained and unresolved plugins, blockers, and items for manual review. Every blocker and manual-review item carries `file`/`files`, `reason`, `owner` (`agent`/`developer`/`tool`) and `nextStep`, so an agent can open the file and act without re-deriving the decision. Statuses are `ready`, `already-clean`, `manual-review`, and `blocked`. Plans always include tests and publish `sourceScope`, `testScope`, a structured `preflight` (skipped tests, nested Git repositories, manual decisions, high-frequency directives and application-entry style/registration gaps), and `completeness` that separates command success from migration completion. Discovered application entries outside `--src-dirs` emit an `out-of-scope-entries` blocker until `--src-dirs` covers them, preventing `verify` and `finalize --apply` from exiting early. Use `--detailed` with `--json` to include full `before`/`after` file payloads. The command exits `0` when it produces a plan, or `2` on an argument or fatal error. With `--fail-on-incomplete` it exits `1` while the plan is blocked, needs review, or misses scope.
-- `verify` checks scan completeness, remaining findings, audit risks, and config dependencies, then applies the proposed cleanup to a temporary copy and runs verification commands sequentially (auto-discovering non-mutating `typecheck`, `lintcheck`, `test:unit`, and `build` scripts from `package.json`, or using explicit `--verify-cmd` commands). It also verifies that deleted files are absent, removed legacy plugins do not reappear, no unresolved template usages remain, and verification commands do not regenerate deleted files. It exits `0` for `ready` or `already-clean`, `1` for `blocked` or `manual-review`, and `2` on an argument or fatal error. `--fail-on-incomplete` also fails a `ready` result whose `completeness` is not `completed`.
-- `finalize` defaults to a read-only preview. With `--apply`, it runs isolated verification before changing the project, rolls back if a write or deletion fails, and reports `completed` (or `already-clean` when nothing remains to clean). The result carries `applyState`: `none` (nothing applied), `partial` (safe cleanup applied but manual items or blockers remain, never reported as target 2 complete) or `complete`. A partial apply keeps `completeness.status: incomplete`; `--fail-on-incomplete` exits `1` for previews and plans that are still incomplete. Removing a legacy plugin or its dependency, deleting non-empty generated declarations, and cleanup that depends on TypeScript glob coverage require isolated verification. The command exits `0` for a successful preview or an apply with status `completed` or `already-clean`. All other apply statuses, including `manual-review` and `blocked`, exit `1`. Argument and fatal errors exit `2`. `--dry-run` and `--apply` are mutually exclusive. `--fail-on-incomplete` makes a preview exit `1` unless `completeness` is `completed`.
+- `plan` prints proposed diffs and deletions, retained and unresolved plugins, `dependencyRemovals`, blockers, and items for manual review. Every blocker and manual-review item carries `file`/`files`, `reason`, `owner` (`agent`/`developer`/`tool`) and `nextStep`. Statuses are `ready`, `already-clean`, `manual-review`, and `blocked`. Plans always include tests and publish `sourceScope`, `testScope`, `preflight`, `completeness`, `stages`, and `verification`. Discovered application entries outside `--src-dirs` emit an `out-of-scope-entries` blocker until `--src-dirs` covers them. Use `--detailed` with `--json` to include full `before`/`after` file payloads. The command exits `0` when it produces a plan, or `2` on an argument or fatal error. With `--fail-on-incomplete` it exits `1` while the plan is blocked, needs review, or misses scope.
+- `finalize` defaults to a read-only preview. With `--apply`, it applies safe config edits and generated-file deletions atomically (rolling back if any write or deletion fails), without editing `package.json` or lockfiles. After applying config/artifact cleanup, if legacy packages remain in `package.json`, `finalize` reports `status: 'manual-review'`, `applyState: 'partial'`, `stages.infrastructureCleanup: 'incomplete'`, and a `remove-dependencies` manual-review item containing the exact native package manager command (`dependencyRemovals[].command`). Once you run that native uninstall command, `plan` and `finalize` report `status: 'already-clean'` and `stages.infrastructureCleanup: 'completed'`.
+- **Three explicit stages (never forged):** every `plan` and `finalize` result distinguishes:
+  - `stages.staticMigration`: `'completed' | 'incomplete' | 'blocked'` — whether source and test explicit-import migration is statically clean.
+  - `stages.infrastructureCleanup`: `'completed' | 'incomplete' | 'blocked'` — whether legacy plugins, generated files, config consumers, and `package.json` dependencies are all removed.
+  - `stages.projectVerification`: always `'not-run'` (alongside `verification: { status: 'not-run', requiredChecks, message }`) — this CLI does not run or fake project-level typecheck, lint, test, or build verification; the agent or developer runs those real commands in the workspace or a Git worktree.
 
-Static top-level functional configs (`export default defineConfig(({ mode }) => ({ plugins: [...] }))` and `mergeConfig(...)`) are supported for plugin cleanup without touching unrelated plugins such as `Vue()`, `VueRouter()`, `VueI18nPlugin()`, or `UnoCSS()`. Full-theme CSS/SCSS imports for Element Plus and Ant Design Vue are detected automatically; otherwise pass `--external-styles element-plus` or `--external-styles ant-design-vue` after confirming resolver side effects are covered. Branched/conditional dynamic configs, inline plugin loading, unknown resolvers, shared configs outside the project, files inside nested Git repositories (unless opted in with `--allow-nested-repos`), and generated files with unresolved consumers require manual review. Computed ESLint paths, YAML references and a TypeScript config whose final `files` entry would be removed without a local `include` or project references are also reviewed manually. A package dependency in a parent workspace manifest remains with its owner. The temporary copy isolates project files and links installed dependencies through `node_modules`. Commands run outside an operating-system sandbox with the caller’s permissions and can write to external paths or linked dependencies. Use trusted project-local commands.
+Static top-level functional configs (`export default defineConfig(({ mode }) => ({ plugins: [...] }))` and `mergeConfig(...)`) are supported for plugin cleanup without touching unrelated plugins such as `Vue()`, `VueRouter()`, `VueI18nPlugin()`, or `UnoCSS()`. Full-theme CSS/SCSS imports for Element Plus and Ant Design Vue are detected automatically; otherwise pass `--external-styles element-plus` or `--external-styles ant-design-vue` after confirming resolver side effects are covered. Branched/conditional dynamic configs, inline plugin loading, unknown resolvers, shared configs outside the project, files inside nested Git repositories (unless opted in with `--allow-nested-repos`), and generated files with unresolved consumers require manual review. Computed ESLint paths, YAML references and a TypeScript config whose final `files` entry would be removed without a local `include` or project references are also reviewed manually. A package dependency in a parent workspace manifest remains with its owner.
 
-Infrastructure cleanup requires a build and, for TypeScript projects, a typecheck. This applies to auto-discovered and explicit commands. Missing gates produce `verification-incomplete` and block apply. Explicit commands can be classified with `--verify-cmd 'build=./scripts/compile-app'` or `--verify-cmd 'typecheck=./scripts/check-types'`. The API accepts `{ command, gates }` entries in `verifyCommands`. Reports show `coverage` and `missingGates`. Use `--allow-incomplete-verification` only when accepting specific missing gates. The result retains the missing gates and records the waiver in `verificationWaiver`.
+The public API exposes `planMigration(options)`, `finalizeMigration(options)`, and `analyzeGlobalDirectives(project, registry, options)`.
 
-The plan and dry-run list a writable project-local pnpm lockfile as pending. Dependency removal computes the actual edit offline in the temporary copy, with scripts disabled. A frozen lockfile check must pass before the manifest and lockfile are applied together. An external, unsupported or unrefreshable lockfile leaves cleanup unapplied with `lockfile-update-required` for manual review.
-
-`already-clean` means no legacy auto-import infrastructure remains. The lifecycle still checks for unresolved components and directives without a registry. Keep the project’s TypeScript or Vue typecheck, ESLint, builds and tests running to catch regressions. `completed` means planned cleanup was applied after verification under the reported gate policy. Check `missingGates` and any waiver before treating it as full verification.
-
-The repository acceptance suite uses real Vite and Vue compilation, TypeScript and SSR to test explicit imports and cleanup. Element Plus and the legacy plugins are lightweight fixtures. Verify ElementPlusResolver styles and runtime behavior in the actual target project.
-
-The public API exposes `planMigration(options)`, `verifyMigration(options)`, `finalizeMigration(options)`, `discoverVerificationPlan(root, workspaceRoot)` and the command-only `discoverVerificationCommands(root, workspaceRoot)`.
-
-Automatic theme coverage requires a static dependency chain in every app entry. Module scripts and stylesheets in the same HTML file count as one entry. Static HTML pages without either kind of declaration are excluded. Projects without root HTML files check each conventional `src/main.*` or `src/index.*` entry separately. For coverage that cannot be established statically, confirm it with `--external-styles`.
+Automatic theme coverage requires a static dependency chain in every app entry. Module scripts and stylesheets in the same HTML file count as one entry. Static HTML pages without either kind of declaration are excluded. Projects without root HTML files check each conventional `src/main.*` or `src/index.*` entry separately, plus any `src/` file calling `createApp`/`createSSRApp`. For coverage that cannot be established statically, confirm it with `--external-styles`.
 
 Global Vue registrations are scoped to mounted apps and exported SSR apps reachable from application entries. A template shared across apps, or without a provable app root, uses the intersection of their registrations.
 
-Lifecycle scans use the Vue plugin's `isCustomElement` compiler option. Inline rules can be read statically. Imported options or spreads can be resolved by loading the Vite configuration in a temporary copy. If the rule remains unresolved, a diagnostic marks the template scan partial and blocks cleanup.
+Lifecycle scans read the Vue plugin's static `isCustomElement` compiler option. If a config spreads runtime options that cannot be read statically, pass `isCustomElement` via the API or review the partial-scan diagnostic before applying cleanup.
+
+## Deterministic directive migration
+
+When `directives` mode is enabled, `migrate` analyzes every implicit template directive using verified module sources from `GlobalDirectives`, resolver mappings, and existing `app.directive` registrations (never guessing modules by directive name, never hardcoding business paths, and never treating `GlobalDirectives` type declarations as runtime registration evidence):
+
+- **Local explicit import by default:** migration preserves original binding and per-file scope. Auto-imported directives with a proven source migrate to per-file local explicit imports (for example `import { ElLoadingDirective as vLoading } from 'element-plus'`) and are never automatically promoted to global scope based on usage frequency.
+- **Explicit opt-in global registration (`--global-directives <list>`):** when the agent or developer explicitly chooses application-level registration for a public directive (for example `migrate --global-directives loading`), `migrate` confirms all 7 preconditions — unambiguous single `createApp`/`createSSRApp` instance per entry, all discovered application entries, no conflicting same-name global bindings, unconditional pre-`mount` registration timing, standalone `src/global-directives.d.ts` type coverage, UI style side-effect coverage, and Vitest `setupFiles` `config.global.directives` coverage — and then inserts the explicit `import` and `app.directive('<name>', ...)` in every entry plus `src/global-directives.d.ts`.
+- **Preserves local & custom directives:** component-local `const vXxx = ...` / Options API `directives` bindings and existing real runtime global registrations are preserved untouched; existing conflicting `app.directive('name', customImpl)` registrations are never overwritten and are surfaced as manual findings.
+- **Safe fallback:** if an explicitly selected directive fails any safety precondition (for example conditional/multi-instance `createApp`, an SSR helper, or unconfirmed test setup coverage), `migrate` falls back to per-file local directive imports; if styles, source modules, or cross-repository boundaries are unresolved, it emits a manual finding.
+- **Automatic `check` recognition:** `check` recognizes real runtime `app.directive` / `app.use` global registrations automatically without needing `--ignore-directives` to hide directives (and `check --report-unknown-components` also verifies directives after `components.d.ts` is deleted).
 
 ## Vite plugin
 
@@ -225,7 +237,7 @@ The plugin reads sources from disk, so earlier transforms cannot hide implicit i
 | `includeTests` | Include unit test files and directories in the scan. Defaults to `false`. |
 | `exclude` | Extra globs alongside dependency, build, config, declaration and test exclusions. |
 | `alias` | Explicit local path aliases, such as `{ '@': 'src' }`. These override discovered aliases with the same key. |
-| `unimportItems`, `importsDts`, `componentsDts` | Registry paths relative to the root. Explicit paths take priority over discovery. An explicit unimport dump takes priority over an explicit imports declaration. |
+| `unimportItems`, `importsDts`, `componentsDts` | Registry paths relative to the root (or external absolute paths). Explicit paths take priority over discovery. An explicit unimport dump takes priority over an explicit imports declaration. |
 | `packageSpecifiers` | Package specifier overrides. Defaults include `element-plus/es` → `element-plus` and `ant-design-vue/es` → `ant-design-vue`. |
 | `ignoreImports`, `ignoreComponents`, `ignoreDirectives` | Intentional globals to exclude from migration. |
 | `externalStyles` | Package names, module paths or project-relative source prefixes whose resolver effects are covered. |
@@ -238,7 +250,7 @@ Local project SFCs, `vue`, and `vue-router` components and directives migrate au
 
 ## Before and after
 
-This example assumes `element-plus` and `vue-router` were confirmed with `--external-styles`.
+This example assumes `element-plus` styles are covered in every application entry (or confirmed with `--external-styles`).
 
 ```diff
  <script setup lang="ts">
@@ -258,11 +270,11 @@ This example assumes `element-plus` and `vue-router` were confirmed with `--exte
  </template>
 ```
 
-If Element Plus `v-loading` is intentionally global, register it once with `import { ElLoading } from 'element-plus'` and `app.use(ElLoading)` in `src/main.ts`. Configure `ignoreDirectives: ['loading']` or pass `--ignore-directives loading`.
+For directives such as Element Plus `v-loading` (or custom project directives declared in `GlobalDirectives`), `migrate` defaults to per-file local explicit imports (`import { ElLoadingDirective as vLoading } from 'element-plus'`). When you explicitly opt into application-level registration with `--global-directives loading`, `migrate` inserts `import { ElLoadingDirective } from 'element-plus'` and `app.directive('loading', ElLoadingDirective)` in every application entry (plus `src/global-directives.d.ts` when needed), and `check` recognizes that runtime registration without `--ignore-directives`.
 
 ## Real-World Pitfalls
 
-- **Vitest and Vite import different globals.** Compare AutoImport options in `vitest.config.*` and `vite.config.*`. Replace `vi.stubGlobal` and `globalThis` assignments with `vi.mock(...)` against the actual imported module. Move Vue Test Utils overrides from `global.components` to `global.stubs`. If imports now reach `vue-router/auto-routes`, load the route plugin in Vitest or configure a resolvable alias or stub. [Vitest module mocks](https://vitest.dev/guide/mocking/modules.html) · [Vue Test Utils mounting options](https://test-utils.vuejs.org/api/#global)
+- **Vitest and Vite import different globals.** Compare AutoImport options in `vitest.config.*` and `vite.config.*`. Replace `vi.stubGlobal`, `globalThis`/`window`/`global` assignments, `vi.spyOn(globalThis, ...)`, and `Object.assign(globalThis, ...)` with explicit `vi.mock(...)` against the actual imported module. Move Vue Test Utils overrides (including shared stub spreads in Vitest `setupFiles`) from `global.components` to `global.stubs`. If imports now reach `vue-router/auto-routes`, load the route plugin in Vitest or configure a resolvable alias or stub. [Vitest module mocks](https://vitest.dev/guide/mocking/modules.html) · [Vue Test Utils mounting options](https://test-utils.vuejs.org/api/#global)
 - **A whole-object `v-model` reassigns a reactive constant.** Explicitly importing `reactive` lets Vue classify `const form = reactive(...)` as `SETUP_REACTIVE_CONST`. A whole-object `v-model="form"` may then produce `ILLEGAL_REASSIGNMENT` in Vite or Rolldown. Bind individual fields, handle the update by mutating the existing object, or use a `ref` if replacing the entire value is intentional.
 - **UI stubs need the public API used by composite components.** If an explicit `ElInputNumber` import triggers a null access on mount, check whether the global `ElInputStub` exposes its input ref with `expose({ input })` and provides the expected input element.
 - **A source directory belongs to a nested Git repository.** Review its skipped files and target its root explicitly if it belongs in the batch. Handle commits and parent references in their owning repositories.
@@ -286,42 +298,50 @@ pnpm exec vite-vue-explicit-imports migrate --include-tests --share-test-registr
 pnpm exec eslint --fix src tests      # import ordering and project-mandated template casing
 pnpm exec oxlint --fix src tests
 
-# 3. Fix every remaining task by kind (test-global-mock, high-frequency-directive,
-#    entry-coverage, generated-file-reference, ...), then verify:
+# 3. Fix every remaining task by kind (test-global-mock, test-global-component,
+#    entry-coverage, generated-file-reference, ...) and verify affected tests in batches.
 
-# 4. Project verification and idempotency
+# 4. Static completeness and idempotency
+pnpm exec vite-vue-explicit-imports check --include-tests --share-test-registry --fail-on-incomplete
+pnpm exec vite-vue-explicit-imports migrate --include-tests --share-test-registry --dry-run --fail-on-incomplete
+
+# 5. Infrastructure teardown + native dependency removal
+pnpm exec vite-vue-explicit-imports plan --fail-on-incomplete
+pnpm exec vite-vue-explicit-imports finalize --dry-run
+pnpm exec vite-vue-explicit-imports finalize --apply
+pnpm remove unplugin-auto-import unplugin-vue-components
+pnpm exec vite-vue-explicit-imports plan --fail-on-incomplete   # expects already-clean
+
+# 6. Real project verification (in workspace or Git worktree)
 pnpm run typecheck
 pnpm run lint
 pnpm run test:unit
 pnpm run build                        # per entry when the project has multiple HTML entries
-pnpm exec vite-vue-explicit-imports check --include-tests --share-test-registry --fail-on-incomplete
-pnpm exec vite-vue-explicit-imports migrate --include-tests --share-test-registry --dry-run --fail-on-incomplete
-
-# 5. Capability exit
-pnpm exec vite-vue-explicit-imports plan --capabilities script-imports,template-components --fail-on-incomplete
-pnpm exec vite-vue-explicit-imports verify --capabilities script-imports,template-components   --verify-cmd 'typecheck=pnpm run typecheck' --verify-cmd 'lint=pnpm run lint'   --verify-cmd 'test=pnpm run test:unit' --verify-cmd 'build=pnpm run build'
-pnpm exec vite-vue-explicit-imports finalize --apply --capabilities script-imports,template-components   --verify-cmd 'typecheck=pnpm run typecheck' --verify-cmd 'lint=pnpm run lint'   --verify-cmd 'test=pnpm run test:unit' --verify-cmd 'build=pnpm run build'
 ```
 
 Acceptance means all of the following, not only exit code 0:
 
 - `check` reports `completeness.status: completed` with the intended test scope; the repeated
   `migrate` dry run reports no changes.
-- No source or test relies on auto-imported values, components or directives.
-- The project's real typecheck, ESLint/Oxlint, unit tests and every production entry build pass.
-- `unplugin-auto-import`/`unplugin-vue-components`, their registries and every config consumer
-  (`eslint.config.*`, `.oxlintrc.json`, `tsconfig*.json`, package scripts) are updated or removed.
+- No source or test relies on auto-imported values, components or directives (and directives are
+  genuinely registered globally or imported locally, not hidden with `--ignore-directives`).
+- `unplugin-auto-import`/`unplugin-vue-components`, their registries, config consumers
+  (`eslint.config.*`, `.oxlintrc.json`, `tsconfig*.json`, package scripts), and `package.json`
+  dependencies (via the native package manager) are removed, so `plan` reports `already-clean` with
+  `stages.infrastructureCleanup: completed`.
+- The project's real typecheck, ESLint/Oxlint, unit tests and every production entry build pass in
+  the workspace or a Git worktree (never assumed from `stages.projectVerification: 'not-run'`).
 - A dirty nested repository (for example `src/commons`) has its own commit and the parent pointer
   is updated separately; no host-only alias was written inside it.
 - No unrelated business assertion, deploy file, CI script or template comment changed.
 
-A `finalize --apply` result with `status: manual-review`, `applied: true` and
-`applyState: 'partial'` is a safe partial cleanup, not a finished migration. Read each remaining
-`manualReview` item's `owner` and `nextStep`, resolve it, and repeat from `plan`; use
-`--allow-incomplete-verification` only with a recorded, reviewed reason.
+A `finalize --apply` result with `status: manual-review`, `applied: true`, `applyState: 'partial'`,
+and `manualReview` containing `remove-dependencies` means config and generated-file cleanup is done,
+while `package.json`/lockfile uninstall still needs the native package manager command listed in
+`dependencyRemovals[].command`.
 
 ## Remove the legacy plugins
 
-Use the initial `check` counts as a baseline. Migrate and verify one directory at a time, then promote each clean category to `strict`. After a full clean scan, run `plan`, verify the proposed cleanup with your build, typecheck and tests, and then apply it with `finalize --apply`. Resolve any retained plugins, registries or manifest entries listed for manual review.
+Use the initial `check` counts as a baseline. Migrate and verify one directory at a time, then promote each clean category to `strict`. After a full clean scan, run `plan`, preview with `finalize --dry-run`, apply with `finalize --apply`, uninstall the legacy dependencies with the project's native package manager, and verify with the project's real typecheck, lint, tests, and build.
 
 [MIT](LICENSE)

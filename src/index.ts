@@ -31,10 +31,17 @@ export type {
   AutoImportCapability, AutoImportPlugin, ConfigConsumer, ConfigDependencyGraph, ConfigKind, ConfigScriptReference, DiscoverConfigOptions,
   GeneratedFile, GeneratedFileKind, ManualReviewItem, PluginDynamicRisk, PluginOptions, PluginUsage, ResolverOption, SourceSpan,
 } from './config-graph'
-export { planMigration, verifyMigration, finalizeMigration } from './lifecycle'
+export { planMigration, finalizeMigration } from './lifecycle'
 export type {
-  MigrationStatus, MigrationOptions, VerificationOptions, FinalizeOptions, MigrationPlan, MigrationVerification,
-  MigrationFinalization, MigrationIssue, PlannedPluginRemoval, ProjectExitStatus, RetainedPlugin, UnresolvedPlugin, PlannedEdit, PlannedDeletion,
+  MigrationStatus, MigrationOptions, FinalizeOptions, MigrationPlan, MigrationFinalization, MigrationIssue,
+  MigrationStages, MigrationVerificationState, PlannedDependencyRemoval, PlannedPluginRemoval, ProjectExitStatus,
+  ProjectVerificationStatus, RequiredVerificationCheck, RetainedPlugin, StageStatus, StaticDetectionCapabilities,
+  StaticMigrationStatus, UnresolvedPlugin, PlannedEdit, PlannedDeletion,
 } from './lifecycle'
-export { discoverVerificationCommands, discoverVerificationPlan } from './lifecycle-files'
-export type { DiscoveredVerificationPlan, IsolatedVerification, VerificationCommand, VerificationCommandResult, VerificationCoverage, VerificationGate } from './lifecycle-files'
+export { detectPackageManager, formatRemoveDependencyCommand } from './lifecycle-files'
+export type { PackageManager } from './lifecycle-files'
+export { analyzeGlobalDirectives, applyGlobalDirectiveToEntry, planGlobalDirectiveDeclaration } from './directives'
+export type {
+  AnalyzeGlobalDirectivesOptions, DirectiveSourceEvidence, DirectiveTestCoverage, GlobalDirectiveAnalysis,
+  GlobalDirectivePlanItem, GlobalDirectiveStrategy, PlannedDeclarationEdit,
+} from './directives'

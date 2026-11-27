@@ -261,7 +261,7 @@ test('warns about high-frequency directives and per-entry style and registration
   })
   const audit = auditProject({ root })
   expect(audit.preflight.directives).toEqual([
-    { name: 'v-loading', occurrences: 5, files: 5, recommendGlobal: true, module: 'element-plus' },
+    { name: 'v-loading', occurrences: 5, files: 5, defaultStrategy: 'local-explicit', registeredGlobally: false, module: 'element-plus' },
   ])
   expect(audit.preflight.entries.discovered).toMatchObject([
     { file: resolve(root, 'src/dev/offline-main.ts'), source: 'create-app', styles: ['element-plus'], uses: [] },
