@@ -23,7 +23,8 @@
   ],
   "scripts": {
     "build": "tsdown",
-    "prepublishOnly": "pnpm run build",
+    "prepublishOnly": "pnpm run verify:release",
+    "verify:release": "pnpm test && pnpm typecheck && pnpm build && node test/package.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },
