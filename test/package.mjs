@@ -8,7 +8,8 @@ import { version as vue } from 'vue'
 
 const temp = mkdtempSync(join(tmpdir(), 'explicit-imports-'))
 try {
-  const [{ filename }] = JSON.parse(execFileSync('npm', ['pack', '--json', '--pack-destination', temp], { encoding: 'utf8' }))
+  // A publish dry run still needs a real tarball for the isolated consumers.
+  const [{ filename }] = JSON.parse(execFileSync('npm', ['pack', '--no-dry-run', '--json', '--pack-destination', temp], { encoding: 'utf8' }))
   for (const [v, u] of [['5.0.0', '3.3.0'], [vite, vue]]) {
     const cwd = join(temp, v + '-' + u)
     mkdirSync(cwd)
